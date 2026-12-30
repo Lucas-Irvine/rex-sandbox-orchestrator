@@ -1,0 +1,121 @@
+{
+  "Resources": {
+    "Network": {
+      "Type": "AWS::EC2::VPC",
+      "Properties": {
+        "CidrBlock": "10.94.0.0/24"
+      }
+    },
+    "Subnet": {
+      "Type": "AWS::EC2::Subnet",
+      "Properties": {
+        "VpcId": {
+          "Ref": "Network"
+        },
+        "CidrBlock": "10.94.0.0/24",
+        "MapPublicIpOnLaunch": false
+      }
+    },
+    "ProxyGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Properties": {
+        "VpcId": {
+          "Ref": "Network"
+        },
+        "GroupDescription": "Rex endpoint",
+        "SecurityGroupEgress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 22,
+            "ToPort": 22,
+            "CidrIp": "10.94.0.0/24"
+          }
+        ]
+      }
+    },
+    "GuestGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Properties": {
+        "VpcId": {
+          "Ref": "Network"
+        },
+        "GroupDescription": "Private Rex SSH",
+        "SecurityGroupIngress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 22,
+            "ToPort": 22,
+            "SourceSecurityGroupId": {
+              "Ref": "ProxyGroup"
+            }
+          }
+        ]
+      }
+    },
+    "Tunnel": {
+      "Type": "AWS::EC2::InstanceConnectEndpoint",
+      "Properties": {
+        "SubnetId": {
+          "Ref": "Subnet"
+        },
+        "SecurityGroupIds": [
+          {
+            "Ref": "ProxyGroup"
+          }
+        ],
+        "PreserveClientIp": false
+      }
+    },
+    "Guest": {
+      "Type": "AWS::EC2::Instance",
+      "Properties": {
+        "ImageId": "",
+        "InstanceType": "t3.small",
+        "SubnetId": {
+          "Ref": "Subnet"
+        },
+        "SecurityGroupIds": [
+          {
+            "Ref": "GuestGroup"
+          }
+        ],
+        "CreditSpecification": {
+          "CPUCredits": "standard"
+        },
+        "MetadataOptions": {
+          "HttpTokens": "required",
+          "HttpPutResponseHopLimit": 1
+        },
+        "BlockDeviceMappings": [
+          {
+            "DeviceName": "/dev/xvda",
+            "Ebs": {
+              "VolumeType": "gp3",
+              "VolumeSize": 12,
+              "Encrypted": true,
+              "DeleteOnTermination": true
+            }
+          }
+        ],
+        "InstanceInitiatedShutdownBehavior": "terminate",
+        "UserData": ""
+      },
+      "DependsOn": "Tunnel"
+    }
+  },
+  "Outputs": {
+    "Instance": {
+      "Value": {
+        "Ref": "Guest"
+      }
+    },
+    "Endpoint": {
+      "Value": {
+        "Fn::GetAtt": [
+          "Tunnel",
+          "Id"
+        ]
+      }
+    }
+  }
+}

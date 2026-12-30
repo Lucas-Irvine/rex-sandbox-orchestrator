@@ -1,0 +1,14 @@
+[coordinator]
+provider = "azure"
+region = "westus2"
+
+[workers]
+default_provider = "azure"
+region = "westus2"
+allowed_providers = ["azure"]
+max_workers = 4
+automatic_fallback = false
+
+[agent]
+default = "claude"
+inference_provider = "bedrock"

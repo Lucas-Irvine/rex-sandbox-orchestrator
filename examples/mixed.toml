@@ -1,0 +1,12 @@
+[coordinator]
+provider = "azure"
+
+[workers]
+default_provider = "azure"
+max_workers = 50
+allowed_providers = ["azure", "aws", "blaxel"]
+automatic_fallback = false
+
+[agent]
+default = "claude"
+inference_provider = "bedrock"

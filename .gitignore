@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.env*
+*.pem
+*.key
+*.pub
+*.parameters.json
+.local/
+*.log
+.DS_Store
+
+target/
+
+/relay/

@@ -1,0 +1,517 @@
+//! Guided setup for hosted fleets and local coordinators.
+use crate::{azure, cloud, private_vm};
+use anyhow::{Context, Result, ensure};
+use rbox_fleet::init::{self, Target};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{self, IsTerminal, Write},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+#[derive(clap::Args)]
+pub struct Options {
+    /// Explicitly use a laptop coordinator and a single test worker.
+    #[arg(long)]
+    local_coordinator: bool,
+    /// Existing Azure coordinator workspace.
+    #[arg(long)]
+    pub(crate) coordinator: Option<String>,
+    /// Two dedicated, enrolled Azure worker workspaces.
+    #[arg(long,value_delimiter=',',num_args=1..=2)]
+    pub(crate) workers: Vec<String>,
+    /// Allow this VM identity to read, start and deallocate only the listed worker VMs.
+    #[arg(long, requires = "account")]
+    pub(crate) grant_power: bool,
+    /// Replace daily Azure cutoffs with a coordinator timer after checking VM permissions.
+    #[arg(long, requires = "grant_power")]
+    pub(crate) idle_shutdown: bool,
+    /// Configure the hosted fleet without starting Claude.
+    #[arg(long)]
+    pub(crate) prepare_only: bool,
+    /// Minutes during which the coordinator may start the dedicated VMs.
+    #[arg(long,default_value_t=60,value_parser=clap::value_parser!(u32).range(1..=1440))]
+    pub(crate) minutes: u32,
+    /// Lowercase Rex session name.
+    #[arg(long)]
+    project: Option<String>,
+    #[arg(long,value_parser=["local","azure","aws","gcp"])]
+    provider: Option<String>,
+    /// Dedicated rbox workspace. Defaults to PROJECT-test.
+    #[arg(long)]
+    workspace: Option<String>,
+    #[arg(long)]
+    pub(crate) account: Option<String>,
+    #[arg(long)]
+    profile: Option<String>,
+    #[arg(long)]
+    region: Option<String>,
+    #[arg(long)]
+    zone: Option<String>,
+    #[arg(long)]
+    credit_receipt: Option<String>,
+    /// Preview setup without logging in, creating a session or spending.
+    #[arg(long)]
+    pub(crate) plan: bool,
+    /// Approve the displayed setup in the specified account. Power grants require --grant-power.
+    #[arg(long, requires = "account", conflicts_with = "plan")]
+    pub(crate) yes: bool,
+    /// Use Claude Code's configured sign-in or the local Bedrock launcher.
+    #[arg(long,value_parser=["bedrock","claude"])]
+    agent: Option<String>,
+}
+pub(crate) fn ask(label: &str, default: &str) -> Result<String> {
+    ensure!(
+        io::stdin().is_terminal(),
+        "interactive terminal required for {label}"
+    );
+    eprint!("{label} [{default}] ");
+    io::stderr().flush()?;
+    let mut line = String::new();
+    ensure!(io::stdin().read_line(&mut line)? > 0, "setup cancelled");
+    Ok(if line.trim().is_empty() {
+        default
+    } else {
+        line.trim()
+    }
+    .to_string())
+}
+pub(crate) fn cli(args: &[&str]) -> Result<Value> {
+    let o = Command::new(std::env::current_exe()?)
+        .args(args)
+        .stderr(std::process::Stdio::inherit())
+        .stdin(std::process::Stdio::inherit())
+        .output()?;
+    ensure!(o.status.success(), "rbox {} stopped", args[0]);
+    serde_json::from_str(
+        std::str::from_utf8(&o.stdout)?
+            .lines()
+            .last()
+            .context("empty rbox response")?,
+    )
+    .context("unexpected rbox response")
+}
+fn launcher(agent: Option<&str>) -> Result<PathBuf> {
+    let bin = std::env::home_dir().context("HOME")?.join(".local/bin");
+    let bedrock = ["claude-bedrock", "claude-rex-bedrock"]
+        .into_iter()
+        .map(|s| bin.join(s))
+        .find(|p| p.is_file());
+    let path = match agent {
+        Some("bedrock") => bedrock.context("no configured Claude Bedrock launcher")?,
+        Some("claude") => cloud::executable("claude")?,
+        _ => match bedrock {
+            Some(path) => path,
+            None => cloud::executable("claude")
+                .context("install Claude Code and sign in before starting chat")?,
+        },
+    };
+    ensure!(
+        path.metadata()?.permissions().mode() & 0o111 != 0,
+        "Claude launcher is not executable"
+    );
+    Ok(path)
+}
+const TARGET: &str = "x86_64-unknown-linux-musl";
+fn runner(root: &Path) -> Result<()> {
+    if init::embedded_runner() {
+        return Ok(());
+    }
+    linux(root, false).map(|_| ())
+}
+pub(crate) fn linux(root: &Path, fleet: bool) -> Result<PathBuf> {
+    let dest = if fleet {
+        root.join(format!(
+            "coordinator-{}-linux-amd64",
+            env!("CARGO_PKG_VERSION")
+        ))
+    } else {
+        init::runner_path(root)
+    };
+    let override_path = std::env::var_os(if fleet {
+        "RBOX_LINUX_COORDINATOR"
+    } else {
+        "RBOX_LINUX_RUNNER"
+    });
+    if override_path.is_none() && dest.is_file() {
+        return Ok(dest);
+    }
+    let tmp = tempfile::tempdir_in(root)?;
+    let path = tmp.path();
+    let input = if let Some(path) = override_path {
+        PathBuf::from(path)
+    } else {
+        eprintln!("Preparing the Linux worker once. This can take a minute.");
+        let rustc = Command::new("rustc")
+            .args(["--print", "target-libdir", "--target", TARGET])
+            .output()?;
+        if !rustc.status.success()
+            || !Path::new(std::str::from_utf8(&rustc.stdout)?.trim()).is_dir()
+        {
+            ensure!(
+                Command::new("rustup")
+                    .args(["target", "add", TARGET])
+                    .status()
+                    .context("install rustup with the Linux musl target or use ./install.sh")?
+                    .success(),
+                "Linux Rust target unavailable"
+            );
+        }
+        fs::create_dir_all(path.join("src/bin"))?;
+        for (file, body) in [
+            ("Cargo.toml", include_str!("../Cargo.toml")),
+            ("Cargo.lock", include_str!("../Cargo.lock")),
+            ("src/runner.rs", include_str!("runner.rs")),
+            ("src/lib.rs", include_str!("lib.rs")),
+            ("src/bin/rbox-runner.rs", include_str!("bin/rbox-runner.rs")),
+            ("src/main.rs", ""),
+            ("src/bin/rbox-fleet.rs", include_str!("bin/rbox-fleet.rs")),
+            (
+                "examples/azure.toml",
+                include_str!("../examples/azure.toml"),
+            ),
+            ("src/fleet/chat.rs", include_str!("fleet/chat.rs")),
+            (
+                "src/fleet/coordinator.md",
+                include_str!("fleet/coordinator.md"),
+            ),
+            ("src/fleet/idle.rs", include_str!("fleet/idle.rs")),
+            ("src/fleet/init.rs", include_str!("fleet/init.rs")),
+            ("src/fleet/layout.rs", include_str!("fleet/layout.rs")),
+            ("src/fleet/mod.rs", include_str!("fleet/mod.rs")),
+            ("src/fleet/placement.rs", include_str!("fleet/placement.rs")),
+            ("src/fleet/power.rs", include_str!("fleet/power.rs")),
+            ("src/fleet/project.rs", include_str!("fleet/project.rs")),
+            ("src/bin/rex-credentials.rs", ""),
+            ("build.rs", include_str!("../build.rs")),
+        ] {
+            fs::create_dir_all(path.join(file).parent().unwrap())?;
+            fs::write(path.join(file), body)?;
+        }
+        let mut cargo = Command::new("cargo");
+        if fleet {
+            cargo.env("RBOX_LINUX_RUNNER", linux(root, false)?);
+        } else {
+            cargo.env_remove("RBOX_LINUX_RUNNER");
+        }
+        let bin = if fleet { "rbox-fleet" } else { "rbox-runner" };
+        ensure!(
+            cargo
+                .current_dir(path)
+                .env("CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER", "rust-lld")
+                .args([
+                    "build",
+                    "--locked",
+                    "--quiet",
+                    "--release",
+                    "--no-default-features",
+                    "--features",
+                    if fleet { "fleet" } else { "runner" },
+                    "--bin",
+                    bin,
+                    "--target",
+                    TARGET,
+                    "--target-dir",
+                    "out"
+                ])
+                .status()?
+                .success(),
+            "could not prepare Linux worker"
+        );
+        path.join("out").join(TARGET).join("release").join(bin)
+    };
+    let data = fs::read(input)?;
+    ensure!(
+        data.starts_with(b"\x7fELF\x02\x01") && data.get(18..20) == Some(&[62, 0][..]),
+        "expected Linux x86-64 worker"
+    );
+    fs::write(path.join("ready"), data)?;
+    fs::rename(path.join("ready"), &dest)?;
+    Ok(dest)
+}
+fn choose_host(o: &mut Options, prompt: impl Fn(&str, &str) -> Result<String>) -> Result<()> {
+    if o.provider.is_some()
+        || o.plan
+        || o.yes
+        || o.coordinator.is_some()
+        || !o.workers.is_empty()
+        || o.grant_power
+        || o.prepare_only
+    {
+        return Ok(());
+    }
+    if !o.local_coordinator {
+        match prompt(
+            "Coordinator host (azure = three enrolled VMs, local = this computer)",
+            "azure",
+        )?
+        .as_str()
+        {
+            "azure" => return Ok(()),
+            "local" => o.local_coordinator = true,
+            _ => anyhow::bail!("choose azure or local for the coordinator"),
+        }
+    }
+    let worker = prompt("Tester host (local, azure, aws, gcp)", "local")?;
+    ensure!(
+        matches!(worker.as_str(), "local" | "azure" | "aws" | "gcp"),
+        "choose local, azure, aws or gcp for the tester"
+    );
+    o.provider = Some(worker);
+    Ok(())
+}
+
+pub fn run(root: &Path, mut o: Options) -> Result<()> {
+    if io::stdin().is_terminal() {
+        choose_host(&mut o, ask)?;
+    }
+    let provider = match o.provider {
+        Some(ref p) => p.clone(),
+        None => "azure".into(),
+    };
+    let p = provider.as_str();
+    let project = match o.project.clone() {
+        Some(n) => n,
+        None if o.plan => "demo".into(),
+        None => {
+            let saved = crate::azure::hosted::defaults(root);
+            let default = if p == "azure" && !o.local_coordinator {
+                saved["project"].as_str().unwrap_or("demo")
+            } else {
+                "demo"
+            };
+            ask("Project name", default)?
+        }
+    };
+    ensure!(
+        azure::valid(&project) && project != "default",
+        "use a short lowercase project name, letters, digits and hyphens only"
+    );
+    if p == "azure" && !o.local_coordinator {
+        ensure!(
+            o.workspace.is_none()
+                && o.credit_receipt.is_none()
+                && o.region.is_none()
+                && o.zone.is_none()
+                && o.profile.is_none()
+                && o.agent.as_deref() != Some("claude"),
+            "hosted Azure uses --coordinator, --workers and Bedrock"
+        );
+        return azure::hosted::setup(root, &project, &o);
+    }
+    ensure!(
+        o.coordinator.is_none() && o.workers.is_empty() && !o.grant_power && !o.prepare_only,
+        "hosted options require Azure"
+    );
+    ensure!(
+        p == "local" || o.local_coordinator,
+        "hosted coordination currently requires Azure. Pass --local-coordinator for a local chat with a cloud tester"
+    );
+    let local = p == "local";
+    let workspace = o.workspace.unwrap_or_else(|| format!("{project}-test"));
+    ensure!(
+        local || azure::valid(&workspace),
+        "choose a shorter --workspace name"
+    );
+    ensure!(o.profile.is_none() || p == "aws", "--profile requires AWS");
+    ensure!(o.zone.is_none() || p == "gcp", "--zone requires GCP");
+    ensure!(
+        !local || (o.account.is_none() && !o.yes),
+        "local mode does not use a cloud account"
+    );
+    ensure!(
+        matches!(p, "aws" | "gcp") || (o.credit_receipt.is_none() && o.region.is_none()),
+        "receipt and region apply only to AWS and GCP"
+    );
+    let binding = root.join(format!("{workspace}.json"));
+    let exists = !local && binding.try_exists()?;
+    if o.plan {
+        println!(
+            "{}",
+            json!({"fleet":format!("{project}/build"),"coordinator":"local","tester":p,"workspace":(!local).then_some(&workspace),"new_vm":!local&&!exists,"needs_receipt":!exists&&matches!(p,"aws"|"gcp")})
+        );
+        return Ok(());
+    }
+    let chat = launcher(o.agent.as_deref())?;
+    cloud::executable("git")?;
+    if local {
+        cloud::executable("python3")?;
+    }
+    let existing = init::preflight(root, &project)?;
+    eprintln!("Coordinator on this computer using {}", chat.display());
+    let target = if local {
+        None
+    } else {
+        ensure!(!existing || exists, "existing project cannot be retargeted");
+        let mut login = vec!["login", p];
+        if let Some(account) = &o.account {
+            login.extend(["--account", account]);
+        }
+        if let Some(profile) = &o.profile {
+            login.extend(["--profile", profile]);
+        }
+        let info = cli(&login)?;
+        let account = cloud::text(&info, "account")?;
+        ensure!(
+            o.account.as_deref().is_none_or(|s| s == account),
+            "account mismatch"
+        );
+        let region = o.region.as_deref().unwrap_or(match p {
+            "azure" => "westus2",
+            "aws" => "us-east-1",
+            _ => "us-central1",
+        });
+        let default_zone = format!("{region}-a");
+        let zone = o.zone.as_deref().unwrap_or(&default_zone);
+        if !exists {
+            let mut create = vec!["create", &workspace, "--provider", p, "--headless"];
+            let receipt;
+            if p != "azure" {
+                create.extend(["--account", account, "--region", region]);
+                if p == "gcp" {
+                    create.extend(["--zone", zone]);
+                }
+                let mut plan = create.clone();
+                plan.push("--plan");
+                let check = cli(&plan)?;
+                eprintln!("{}", serde_json::to_string_pretty(&check)?);
+                ensure!(
+                    check["missing"].as_array().is_some_and(Vec::is_empty),
+                    "resolve missing cloud prerequisites"
+                );
+                receipt = match o.credit_receipt {
+                    Some(file) => file,
+                    None => ask("Verified credit receipt file", "")?,
+                };
+                ensure!(
+                    Path::new(&receipt).is_file(),
+                    "a verified credit receipt is required"
+                );
+                create.extend(["--credit-receipt", &receipt]);
+            } else {
+                ensure!(cfg!(target_os = "macos"), "new Azure hosts require macOS");
+                ensure!(
+                    azure::balances(account)?["startup_margin_passed"] == true,
+                    "Azure credit check failed"
+                );
+            }
+            eprintln!(
+                "Create one billable {p} VM named {workspace} in {account} ({region}). Storage and networking can incur additional charges."
+            );
+            ensure!(
+                o.yes || ask("Create VM? Type yes", "no")? == "yes",
+                "cancelled before provisioning"
+            );
+            runner(root)?;
+            cli(&create)?;
+        }
+        let ws: crate::Workspace = serde_json::from_reader(fs::File::open(&binding)?)?;
+        let b = ws.binding;
+        ensure!(
+            private_vm::provider(&b) == p && b.label == format!("rbox-{workspace}"),
+            "workspace belongs to another provider"
+        );
+        if p == "azure" {
+            ensure!(
+                b.resource_id.split('/').nth(2) == Some(account),
+                "subscription mismatch"
+            );
+        } else {
+            ensure!(
+                b.resource_id.split(':').nth(1) == Some(account),
+                "account mismatch"
+            );
+        }
+        let opened = cli(&["open", &workspace])?;
+        runner(root)?;
+        let actual = if p == "azure" {
+            cloud::run(
+                "az",
+                &[
+                    "vm",
+                    "show",
+                    "--ids",
+                    &b.resource_id,
+                    "--query",
+                    "location",
+                    "-o",
+                    "tsv",
+                ],
+            )?
+        } else {
+            b.resource_id.split(':').nth(2).context("region")?.into()
+        };
+        ensure!(
+            o.region.as_ref().is_none_or(|r| *r == actual),
+            "region mismatch"
+        );
+        Some(Target {
+            host: b.label,
+            provider: p.into(),
+            account: account.into(),
+            region: actual,
+            host_id: b.host_id,
+            endpoint: b.endpoint,
+            session: cloud::text(&opened, "session_id")?.into(),
+        })
+    };
+    let result = init::initialize(root, &project, chat, target)?;
+    eprintln!(
+        "Rex → {project} → build → Coordinator. Test execution uses {p}. Model charges depend on your Claude sign-in."
+    );
+    if result["created"] == false {
+        eprintln!(
+            "Reused existing window. To restart a stopped chat, run rbox fleet chat {project}/build."
+        );
+    }
+    if !io::stdout().is_terminal() {
+        println!("{result}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[derive(clap::Parser)]
+    struct Wizard {
+        #[command(flatten)]
+        options: super::Options,
+    }
+
+    #[test]
+    fn guided_hosts_respect_explicit_choices() {
+        use clap::Parser;
+        for provider in ["local", "azure", "aws", "gcp"] {
+            let mut o = Wizard::parse_from(["init"]).options;
+            super::choose_host(&mut o, |_, default| {
+                Ok(if default == "azure" {
+                    "local"
+                } else {
+                    provider
+                }
+                .into())
+            })
+            .unwrap();
+            assert!(o.local_coordinator);
+            assert_eq!(o.provider.as_deref(), Some(provider));
+        }
+        let mut hosted = Wizard::parse_from(["init"]).options;
+        super::choose_host(&mut hosted, |_, default| Ok(default.into())).unwrap();
+        assert!(!hosted.local_coordinator);
+        for flag in ["--plan", "--provider=local", "--coordinator=control"] {
+            let mut o = Wizard::parse_from(["init", flag]).options;
+            super::choose_host(&mut o, |_, _| panic!("unexpected prompt")).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Rust with the Linux musl target"]
+    fn build_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        super::runner(tmp.path()).unwrap();
+        assert!(super::linux(tmp.path(), true).unwrap().is_file());
+        assert!(super::init::embedded_runner() || super::init::runner_path(tmp.path()).is_file());
+    }
+}

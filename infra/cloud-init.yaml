@@ -1,0 +1,26 @@
+#cloud-config
+disable_root: true
+ssh_pwauth: false
+users:
+  - default
+  - name: worker
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: null
+    ssh_authorized_keys:
+      - __WORKER_KEY__
+write_files:
+  - path: /etc/ssh/sshd_config.d/00-rex.conf
+    permissions: '0644'
+    content: |
+      PermitRootLogin no
+      AllowAgentForwarding no
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      X11Forwarding no
+      AllowUsers rexadmin worker
+      AllowTcpForwarding no
+      PermitTunnel no
+runcmd:
+  - [systemctl, restart, ssh.socket]
+  - [install, -d, -o, worker, -g, worker, -m, '0700', /home/worker/workspace]

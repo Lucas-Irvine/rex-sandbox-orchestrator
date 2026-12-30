@@ -1,0 +1,60 @@
+[package]
+name = "rex-sandbox-orchestrator"
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.89"
+description = "Provision cloud sandboxes and coordinate coding agents through Rex"
+readme = "README.md"
+documentation = "https://docs.rs/rex-sandbox-orchestrator"
+keywords = ["rex", "sandbox", "cli", "agents", "cloud"]
+categories = ["command-line-utilities", "development-tools"]
+default-run = "rbox"
+autobins = false
+include = ["/src/**", "/build.rs", "/infra/**", "/tests/*.rs", "/tests/*.py", "/tests/*.sh", "/examples/*.toml", "/docs/*.md", "/README.md", "/LICENSE*", "/SECURITY.md", "/Cargo.lock", "/install.sh", "/scripts/**", "/validate.sh", "/skills/**"]
+
+[lib]
+name = "rbox_fleet"
+
+[[bin]]
+name = "rbox"
+path = "src/main.rs"
+required-features = ["operator"]
+
+[[bin]]
+name = "rbox-fleet"
+path = "src/bin/rbox-fleet.rs"
+required-features = ["fleet"]
+
+[[bin]]
+name = "rbox-runner"
+path = "src/bin/rbox-runner.rs"
+required-features = ["runner"]
+
+[[bin]]
+name = "rex-credentials"
+path = "src/bin/rex-credentials.rs"
+required-features = ["credentials"]
+
+[features]
+default = ["operator"]
+operator = ["fleet", "dep:base64", "dep:plist", "dep:sha2", "dep:time", "dep:zip"]
+fleet = ["runner", "dep:clap", "dep:serde", "dep:tempfile", "dep:toml"]
+runner = ["dep:libc", "dep:wait-timeout"]
+credentials = ["dep:quick-xml", "dep:serde"]
+
+[dependencies]
+anyhow = "1"
+base64 = { version = "0.22", optional = true }
+clap = { version = "4", features = ["derive"], optional = true }
+libc = { version = "0.2", optional = true }
+plist = { version = "1", optional = true }
+quick-xml = { version = "0.43", features = ["serialize"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = "1"
+sha2 = { version = "0.10", optional = true }
+tempfile = { version = "3", optional = true }
+time = { version = "0.3", features = ["parsing", "formatting"], optional = true }
+toml = { version = "0.9", optional = true }
+wait-timeout = { version = "0.2", optional = true }
+zip = { version = "4", default-features = false, features = ["deflate"], optional = true }
