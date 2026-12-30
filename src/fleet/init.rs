@@ -84,6 +84,7 @@ pub fn initialize(
     }
     let host_id = identity("")?;
     let mut s = State {
+        registered_only: false,
         name: name.clone(),
         chat_launcher: Some(launcher),
         policy: Policy::default(),

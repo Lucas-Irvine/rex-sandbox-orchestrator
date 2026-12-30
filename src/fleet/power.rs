@@ -197,7 +197,7 @@ pub(super) fn host(root: &Path, pool: Pool, launch: bool) -> Result<()> {
     let path = root.join(format!("{project}.{fleet}.json"));
     let config = root.join(format!(".power-{project}-{fleet}.pool"));
     let existing = path.try_exists()?;
-    let mut s = if existing {
+    let s = if existing {
         load(&path)?
     } else {
         let occupied = placement::occupied(root)?;
@@ -219,6 +219,7 @@ pub(super) fn host(root: &Path, pool: Pool, launch: bool) -> Result<()> {
         policy.workers.region = scope.region.clone();
         policy.workers.max_workers = Some(2);
         State {
+            registered_only: false,
             name: pool.fleet.clone(),
             host_id: id.clone(),
             chat_launcher: None,
@@ -246,6 +247,103 @@ pub(super) fn host(root: &Path, pool: Pool, launch: bool) -> Result<()> {
     if launch {
         operate(&pool, &s, None).context("check the VM power role before starting chat")?;
     }
+    finish(root, &path, s, launch, Some((&config, &pool)))
+}
+
+pub(super) fn registered(
+    root: &Path,
+    project: &str,
+    provider: &str,
+    expected: &str,
+    roles: [&String; 2],
+    launch: bool,
+) -> Result<()> {
+    cloud(provider)?;
+    let name = format!("{project}/build");
+    layout::split_name(&name)?;
+    ensure!(project != "default", "choose a project");
+    let id = identity("")?;
+    ensure!(id == expected, "unexpected Rex coordinator");
+    let inv = placement::Inventory::load(root)?;
+    let mut policy = Policy::default();
+    policy.coordinator.provider = Some(provider.into());
+    inv.check_coordinator(&policy, &id)?;
+    policy.coordinator = inv
+        .coordinator
+        .as_ref()
+        .context("register coordinator first")?
+        .1
+        .clone();
+    policy.agent.default = Some("claude".into());
+    policy.agent.inference_provider = Some("bedrock".into());
+    let path = root.join(format!("{project}.build.json"));
+    let existing = path.try_exists()?;
+    let mut used = placement::occupied(root)?;
+    let mut s = if existing {
+        let s = load(&path)?;
+        ensure!(
+            s.registered_only
+                && s.name == name
+                && s.host_id == id
+                && s.policy.coordinator == policy.coordinator
+                && s.workers.len() == 2,
+            "existing fleet differs"
+        );
+        s
+    } else {
+        State {
+            name,
+            host_id: id.clone(),
+            registered_only: true,
+            policy,
+            workers: Default::default(),
+            chat_launcher: None,
+            max_workers: 2,
+            coordinator: String::new(),
+            layout: None,
+            context: Default::default(),
+            tasks: Default::default(),
+            requested: Default::default(),
+        }
+    };
+    used.insert(id);
+    for (key, p) in ["writer", "tester"].into_iter().zip(roles) {
+        cloud(p)?;
+        let filter = Filter {
+            provider: Some(p.clone()),
+            ..Default::default()
+        };
+        let w = if existing {
+            let w = s.workers.get(key).context("missing role")?;
+            ensure!(
+                filter.matches(w) && inv.hosts.get(&w.host) == Some(w) && !busy(&s, key),
+                "worker changed or busy"
+            );
+            w.clone()
+        } else {
+            let w = inv.allocate(&used, &filter, 1)?.remove(0);
+            used.insert(w.host_id.clone());
+            if !s.policy.workers.allowed_providers.contains(p) {
+                s.policy.workers.allowed_providers.push(p.clone());
+            }
+            w
+        };
+        placement::verify(&w)?;
+        s.workers.insert(key.into(), w);
+    }
+    finish(root, &path, s, launch, None)
+}
+
+fn finish(
+    root: &Path,
+    path: &Path,
+    mut s: State,
+    launch: bool,
+    power: Option<(&Path, &Pool)>,
+) -> Result<()> {
+    let (project, _) = layout::split_name(&s.name)?;
+    let id = s.host_id.clone();
+    let existing = path.try_exists()?;
     let base = root.join("projects").join(project);
     let repo = base.join("repo");
     if existing {
@@ -267,9 +365,11 @@ pub(super) fn host(root: &Path, pool: Pool, launch: bool) -> Result<()> {
         s.coordinator = layout.block.clone();
         rex("", &["block", "rename", &layout.block, "Coordinator"])?;
         s.layout = Some(layout);
-        save(&path, &s)?;
+        save(path, &s)?;
     }
-    save(&config, &pool)?;
+    if let Some((config, pool)) = power {
+        save(config, pool)?;
+    }
     let l = layout::check(&s)?;
     let mut block = Value::Null;
     if launch {
@@ -278,30 +378,30 @@ pub(super) fn host(root: &Path, pool: Pool, launch: bool) -> Result<()> {
             block = b["block_id"].clone();
         } else {
             let exe = std::env::current_exe()?;
-            let response = api(
-                "",
-                &[
-                    "run",
-                    "-b",
-                    &l.block,
-                    "--split=below",
-                    "--ratio",
-                    "75",
-                    "--label",
-                    label,
-                    "--json",
-                    "--shell=none",
-                    "--",
-                    exe.to_str().context("path")?,
-                    "chat",
-                    &s.name,
-                ],
-            )?;
+            let mut args = vec![
+                "run",
+                "-b",
+                &l.block,
+                "--split=below",
+                "--ratio",
+                "75",
+                "--label",
+                label,
+                "--json",
+                "--shell=none",
+                "--",
+                exe.to_str().context("path")?,
+            ];
+            if embedded() {
+                args.push("fleet");
+            }
+            args.extend(["chat", &s.name]);
+            let response = api("", &args)?;
             block = response["block_ids"][0].clone();
         }
     }
     show(
-        json!({"fleet":s.name,"coordinator":"azure","layout":l,"chat_block":block,"start_before":pool.until}),
+        json!({"fleet":s.name,"coordinator":s.policy.coordinator.provider,"layout":l,"chat_block":block,"start_before":power.map(|(_,pool)|pool.until)}),
     )
 }
 

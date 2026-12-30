@@ -1,8 +1,8 @@
 # rbox
 
-Set up a coding team in Rex. Choose where the coordinator runs and where it sends work. Each project gets a Rex session, each fleet gets a window, and you talk to the coordinator in a terminal pane.
+Run a coding team in Rex. Choose a cloud for your coordinator, writer, and tester. The coordinator runs remotely by default, so work can continue while your laptop sleeps.
 
-## Start a fleet
+## Start a project
 
 From this checkout with Rust 1.89+ and Rex installed, run
 
@@ -11,17 +11,16 @@ cargo install --locked --path . --bin rbox
 rbox init
 ```
 
-The wizard asks where to run your team.
+Pick a provider for each role. Press Enter to use the same cloud for all three, or mix providers across [enrolled Rex hosts](docs/fleet-cli.md#registered-hosts). Choose `local` for a quick test on your computer.
 
-| Coordinator | Workers | What to expect |
-| --- | --- | --- |
-| This computer | One tester here, on Azure, AWS, or Google Cloud | Start locally with Claude Code and Python 3. Keep your computer awake. |
-| Azure VM | Two Azure VMs, a writer and a tester | Work continues when your laptop sleeps. Requires [three enrolled hosts](docs/fleet-cli.md#azure) and [Bedrock access](docs/coordinator.md). |
+Open **your project → build → Coordinator chat** in Rex and try this request.
 
-Open **your project → build** in Rex and ask the coordinator to try a task.
+> Have the writer split a dinner bill evenly in Python. Have the tester cover an extra penny. Show me the diff.
 
-> Write a Python function that splits a dinner bill evenly. Test what happens with an extra penny and show me the diff.
+## Manage it in Rex
 
-Use `rbox status` to check accounts and credits. Cloud compute and model usage can incur separate charges.
+Run `rbox rex install` once. Press **⇧⌘P**, type **Rbox**, and choose **Open Manager**. The sidebar has a tab for each connected provider. You can also run `rbox status` to check accounts and credits.
+
+Cloud compute and model usage can incur separate charges. Hosted chat uses Bedrock. Azure supports managed power controls. Other clouds need running hosts with persistent Rex access.
 
 [Setup guide](docs/fleet-cli.md) · [Account status](docs/status.md) · [Managed sandbox trials](docs/managed.md) · [Security](SECURITY.md)

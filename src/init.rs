@@ -16,7 +16,16 @@ pub struct Options {
     /// Explicitly use a laptop coordinator and a single test worker.
     #[arg(long)]
     local_coordinator: bool,
-    /// Existing Azure coordinator workspace.
+    /// Registered cloud for the remote coordinator. Defaults to Azure.
+    #[arg(long, conflicts_with_all=["local_coordinator","provider"])]
+    coordinator_provider: Option<String>,
+    /// Cloud for a pre-enrolled writer. Defaults to the coordinator's cloud.
+    #[arg(long, conflicts_with = "local_coordinator")]
+    writer_provider: Option<String>,
+    /// Cloud for a pre-enrolled tester. Defaults to the coordinator's cloud.
+    #[arg(long, conflicts_with = "local_coordinator")]
+    tester_provider: Option<String>,
+    /// Coordinator Rex host label, or Azure workspace for managed power setup.
     #[arg(long)]
     pub(crate) coordinator: Option<String>,
     /// Two dedicated, enrolled Azure worker workspaces.
@@ -37,7 +46,8 @@ pub struct Options {
     /// Lowercase Rex session name.
     #[arg(long)]
     project: Option<String>,
-    #[arg(long,value_parser=["local","azure","aws","gcp"])]
+    /// Cloud for the coordinator, or the tester with --local-coordinator.
+    #[arg(long)]
     provider: Option<String>,
     /// Dedicated rbox workspace. Defaults to PROJECT-test.
     #[arg(long)]
@@ -243,16 +253,38 @@ fn choose_host(o: &mut Options, prompt: impl Fn(&str, &str) -> Result<String>) -
         return Ok(());
     }
     if !o.local_coordinator {
-        match prompt(
-            "Coordinator host (azure = three enrolled VMs, local = this computer)",
-            "azure",
-        )?
-        .as_str()
-        {
-            "azure" => return Ok(()),
-            "local" => o.local_coordinator = true,
-            _ => anyhow::bail!("choose azure or local for the coordinator"),
+        eprintln!("Remote providers    {}", rbox_fleet::CLOUDS.join("  "));
+        let host = match &o.coordinator_provider {
+            Some(v) => v.clone(),
+            None => prompt("Coordinator cloud (or local for this computer)", "azure")?,
+        };
+        if host != "local" {
+            rbox_fleet::cloud(&host)?;
+            let writer = match &o.writer_provider {
+                Some(v) => v.clone(),
+                None => prompt("Writer cloud", &host)?,
+            };
+            let tester = match &o.tester_provider {
+                Some(v) => v.clone(),
+                None => prompt("Tester cloud", &host)?,
+            };
+            for p in [&writer, &tester] {
+                rbox_fleet::cloud(p)?;
+            }
+            if host != "azure"
+                || writer != "azure"
+                || tester != "azure"
+                || o.coordinator_provider.is_some()
+                || o.writer_provider.is_some()
+                || o.tester_provider.is_some()
+            {
+                o.coordinator_provider = Some(host);
+                o.writer_provider = Some(writer);
+                o.tester_provider = Some(tester);
+            }
+            return Ok(());
         }
+        o.local_coordinator = true;
     }
     let worker = prompt("Tester host (local, azure, aws, gcp)", "local")?;
     ensure!(
@@ -263,21 +295,137 @@ fn choose_host(o: &mut Options, prompt: impl Fn(&str, &str) -> Result<String>) -
     Ok(())
 }
 
+pub(crate) fn coordinator_cmd(alias: &str, args: &[&str]) -> Result<Value> {
+    ensure!(
+        !args.is_empty()
+            && args.iter().all(|a| !a.is_empty()
+                && a.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-./".contains(&c))),
+        "invalid coordinator argument"
+    );
+    let command = format!(
+        "export PATH=$HOME/.local/bin:$PATH; rbox-fleet {}",
+        args.join(" ")
+    );
+    let data = cloud::invoke(
+        Command::new("ssh").args([
+            "-T",
+            "-oBatchMode=yes",
+            "-oStrictHostKeyChecking=yes",
+            "-oForwardAgent=no",
+            "-oClearAllForwardings=yes",
+            alias,
+            &command,
+        ]),
+        None,
+        180,
+    )?;
+    Ok(serde_json::from_str(&data)?)
+}
+
+fn remote(o: &Options, project: &str, p: &str) -> Result<()> {
+    rbox_fleet::cloud(p)?;
+    let writer = o.writer_provider.as_deref().unwrap_or(p);
+    let tester = o.tester_provider.as_deref().unwrap_or(p);
+    rbox_fleet::cloud(writer)?;
+    rbox_fleet::cloud(tester)?;
+    ensure!(
+        !o.local_coordinator
+            && !o.grant_power
+            && !o.idle_shutdown
+            && o.workers.is_empty()
+            && o.profile.is_none()
+            && o.region.is_none()
+            && o.zone.is_none()
+            && o.workspace.is_none()
+            && o.credit_receipt.is_none()
+            && o.agent.as_deref() != Some("claude")
+            && o.minutes == 60,
+        "registered fleets use existing provider capacity and Bedrock, without Azure power flags"
+    );
+    if o.plan {
+        println!(
+            "{}",
+            json!({"coordinator":p,"host":o.coordinator,"fleet":format!("{project}/build"),"writer":writer,"tester":tester,"new_vm":false,"grant_power":false,"requires":"registered Rex coordinator and two online workers"})
+        );
+        return Ok(());
+    }
+    let host = match &o.coordinator {
+        Some(h) => h.clone(),
+        None => ask("Registered coordinator Rex host label", "")?,
+    };
+    let (alias, id) = rbox_fleet::remote_coordinator(&host)?;
+    let inventory = coordinator_cmd(&alias, &["inventory"])
+        .context("install rbox-fleet and register the coordinator and workers first")?;
+    let scope = &inventory["coordinator"][1];
+    ensure!(
+        inventory["coordinator"][0] == id
+            && scope["provider"] == p
+            && o.account.as_ref().is_none_or(|a| scope["account"] == *a),
+        "wrong coordinator host, cloud or account"
+    );
+    eprintln!("Project {project} on {host} ({p})   writer {writer}   tester {tester}");
+    eprintln!(
+        "Uses existing registered capacity. Check cloud and Bedrock charges before continuing."
+    );
+    ensure!(
+        o.yes || ask("Set up remote fleet? Type yes", "no")? == "yes",
+        "cancelled"
+    );
+    let mut args = vec![
+        "launch",
+        "--project",
+        project,
+        "--expect-coordinator",
+        &id,
+        "--provider",
+        p,
+        "--writer",
+        writer,
+        "--tester",
+        tester,
+    ];
+    if o.prepare_only {
+        args.push("--prepare-only");
+    }
+    let result=coordinator_cmd(&alias,&args).context("check rbox-fleet version, registered capacity, worker identities and project on coordinator")?;
+    ensure!(
+        result["coordinator"] == p
+            && result["fleet"] == format!("{project}/build")
+            && (o.prepare_only || result["chat_block"].is_string()),
+        "unexpected remote fleet result"
+    );
+    if crate::live::connect_desktop(&host).is_err() {
+        eprintln!("Select {host} in Rex");
+    }
+    eprintln!("Rex → {host} → {project} → build");
+    println!("{result}");
+    Ok(())
+}
+
 pub fn run(root: &Path, mut o: Options) -> Result<()> {
     if io::stdin().is_terminal() {
         choose_host(&mut o, ask)?;
     }
-    let provider = match o.provider {
-        Some(ref p) => p.clone(),
-        None => "azure".into(),
-    };
+    let provider = o
+        .coordinator_provider
+        .clone()
+        .or_else(|| o.provider.clone())
+        .unwrap_or_else(|| "azure".into());
     let p = provider.as_str();
+    if p != "local" {
+        rbox_fleet::cloud(p)?;
+    }
+    let registered = o.coordinator_provider.is_some()
+        || o.writer_provider.is_some()
+        || o.tester_provider.is_some()
+        || (!o.local_coordinator && !matches!(p, "azure" | "local"));
     let project = match o.project.clone() {
         Some(n) => n,
         None if o.plan => "demo".into(),
         None => {
             let saved = crate::azure::hosted::defaults(root);
-            let default = if p == "azure" && !o.local_coordinator {
+            let default = if !registered && p == "azure" && !o.local_coordinator {
                 saved["project"].as_str().unwrap_or("demo")
             } else {
                 "demo"
@@ -288,6 +436,13 @@ pub fn run(root: &Path, mut o: Options) -> Result<()> {
     ensure!(
         azure::valid(&project) && project != "default",
         "use a short lowercase project name, letters, digits and hyphens only"
+    );
+    if registered {
+        return remote(&o, &project, p);
+    }
+    ensure!(
+        matches!(p, "local" | "azure" | "aws" | "gcp"),
+        "use a remote coordinator for managed capacity"
     );
     if p == "azure" && !o.local_coordinator {
         ensure!(

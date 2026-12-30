@@ -29,6 +29,21 @@ pub struct Fleet {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Bind a writer and tester from registered inventory, without cloud power grants.
+    Launch {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        expect_coordinator: String,
+        #[arg(long)]
+        writer: String,
+        #[arg(long)]
+        tester: String,
+        #[arg(long)]
+        prepare_only: bool,
+    },
     /// Check the dedicated Linux coordinator's idle policy. Only the timer should apply it.
     Idle {
         #[arg(long)]
@@ -206,6 +221,8 @@ struct Worker {
 }
 #[derive(Serialize, Deserialize)]
 struct State {
+    #[serde(default)]
+    registered_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chat_launcher: Option<PathBuf>,
     #[serde(default)]
@@ -402,6 +419,7 @@ pub fn execute(cli: Fleet) -> Result<()> {
             | Delegate { .. }
             | Scale { .. }
             | CheckPython { .. }
+            | Launch { .. }
             | Hosted { .. }
     ) {
         Some(idle::hold(&root)?)
@@ -412,6 +430,23 @@ pub fn execute(cli: Fleet) -> Result<()> {
         return placement::register(&root, r);
     }
     let name = match &cli.action {
+        Launch {
+            project,
+            provider,
+            expect_coordinator,
+            writer,
+            tester,
+            prepare_only,
+        } => {
+            return power::registered(
+                &root,
+                project,
+                provider,
+                expect_coordinator,
+                [writer, tester],
+                !*prepare_only,
+            );
+        }
         Idle { apply, verify } => return idle::check(&root, *apply, *verify),
         Hosted { launch } => {
             return power::host(
@@ -528,6 +563,7 @@ pub fn execute(cli: Fleet) -> Result<()> {
         let host_id = identity("")?;
         let layout = layout::create(&root, &name, &host_id, repo.as_deref(), &command)?;
         let s = State {
+            registered_only: false,
             chat_launcher: None,
             name,
             max_workers,
@@ -571,7 +607,7 @@ pub fn execute(cli: Fleet) -> Result<()> {
         }
         ServeTools { name } => {
             drop(guard);
-            return chat::serve(&name, s.chat_launcher.is_some());
+            return chat::serve(&name, s.chat_launcher.is_some(), s.registered_only);
         }
         Delegate {
             worker,
@@ -954,6 +990,22 @@ fn collect(root: &Path, path: &Path, id: &str) -> Result<()> {
         .clone();
     save(path, &current)?;
     show(stored)
+}
+
+pub fn remote_coordinator(host: &str) -> Result<(String, String)> {
+    ensure!(
+        valid(host) && host != "local",
+        "choose a registered remote Rex host"
+    );
+    let (ep, id) = resolve(host)?;
+    ensure!(
+        id != identity("")? && placement::component(&id),
+        "expected a distinct remote Rex server"
+    );
+    Ok((
+        ep.strip_prefix("ssh://").context("SSH alias")?.to_owned(),
+        id,
+    ))
 }
 
 #[cfg(test)]

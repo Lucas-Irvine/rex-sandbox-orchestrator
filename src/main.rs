@@ -5,6 +5,7 @@ mod cloud;
 mod init;
 mod live;
 mod managed;
+mod palette;
 mod private_vm;
 mod status;
 use anyhow::{Context, Result, ensure};
@@ -26,6 +27,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Install the Rex palette or open the fleet manager.
+    #[command(subcommand)]
+    Rex(palette::Action),
     /// Show connected accounts, credit balances and expiry dates.
     Status(status::Options),
     /// Set up a new project and start Claude in Rex.
@@ -191,6 +195,7 @@ fn main() -> Result<()> {
         Action::Fleet(_) => unreachable!(),
         Action::Init(_) => unreachable!(),
         Action::Login(_) | Action::Worker { .. } => unreachable!(),
+        Action::Rex(a) => return palette::run(a),
         Action::Status(o) => return status::run(&dir, o),
         Action::Providers { check } => return accounts::list(&dir, *check),
         Action::AzureLink {

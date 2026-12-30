@@ -75,6 +75,18 @@ echo deallocated > "$tmp/a"
 echo deallocated > "$tmp/b"
 jq -n --arg id "$id" '{coordinator:[$id,{provider:"azure",account:"example",region:"westus2"}],hosts:(["a","b"]|map({key:("rbox-"+.),value:{account:"example",region:"westus2",provider:"azure",host:("rbox-"+.),host_id:.,endpoint:("ssh://rbox-"+.),session:"session:worker"}})|from_entries)}' > "$tmp/.local/share/rbox/fleets/inventory"
 jq -n --arg id "$id" '{coordinator:$id,subscription:"example",fleet:"demo/build",until:((now|floor)+600),machines:(["a","b"]|map({key:("rbox-"+.),value:{group:"example",size:"small",uuid:.,host_id:.}})|from_entries)}' > "$tmp/pool"
+if test "${2:-}" = mixed; then
+    inventory="$tmp/.local/share/rbox/fleets/inventory"
+    jq '.coordinator[1].provider="blaxel" | .hosts["rbox-a"].provider="aws" | .hosts["rbox-b"].provider="gcp"' "$inventory" >"$tmp/inventory"
+    mv "$tmp/inventory" "$inventory"
+    "$bin" launch --project demo --provider blaxel --expect-coordinator "$id" --writer aws --tester gcp | jq -e '.chat_block != null and .coordinator=="blaxel"'
+    sleep 2
+    test -f "$tmp/chat"
+    "$bin" status demo/build | jq -e '.workers.writer.provider=="aws" and .workers.tester.provider=="gcp"'
+    echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | "$bin" serve-tools demo/build | jq -e '(.result.tools|map(.name)) as $names | ($names|index("delegate")!=null) and ($names|index("scale")==null)'
+    echo "Registered multi-cloud Rex launch and scoped tools passed"
+    exit 0
+fi
 "$bin" hosted --launch < "$tmp/pool" |jq -e '.chat_block != null'
 sleep 2
 test -f "$tmp/chat"

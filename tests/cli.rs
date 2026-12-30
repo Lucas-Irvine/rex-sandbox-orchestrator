@@ -172,35 +172,7 @@ fn login_checks_and_saved_selectors() {
 #[test]
 fn multi_cloud_registered_capacity() {
     let f = Fixture::new();
-    let path = f.0.path().join("rex");
-    fs::write(&path,r#"#!/bin/sh
-case "$*" in
-*"hosts --json") echo '{"hosts":[{"held":false,"host":{"host_id":"a","label":"a","endpoints":["ssh://a"]}},{"held":false,"host":{"host_id":"b","label":"b","endpoints":["ssh://b"]}}]}' ;;
-*"ssh://a api"*) echo '{"host_id":"a"}' ;;
-*"ssh://b api"*) echo '{"host_id":"b"}' ;;
-*"api call server.status") echo '{"host_id":"c"}' ;;
-*"window ls"*) echo '{"session_id":"session:c","windows":[{"window_id":"window:c"}]}' ;;
-*"block ls"*) echo '{"blocks":[{"block_id":"block:c","window_id":"window:c"}]}' ;;
-*"ls --json") echo '{"sessions":[{"session_id":"session:a"}]}' ;;
-*"new demo"*) echo '{"session_id":"session:c","initial_windows":[{"window_id":"window:c","block_ids":["block:c"]}]}' ;;
-*"block rename"*) exit 0 ;;
-*) exit 2 ;;
-esac
-"#).unwrap();
-    for (host, p) in [("a", "aws"), ("b", "gcp")] {
-        f.ok(&[
-            "fleet",
-            "register",
-            "--provider",
-            p,
-            "--region",
-            "west",
-            "--account",
-            "org",
-            "--host",
-            host,
-        ]);
-    }
+    register_test_workers(&f);
     let request = [
         "fleet",
         "create",
@@ -400,7 +372,23 @@ fn hosted_by_default_and_never_falls_back() {
     assert_eq!(plan["coordinator"], "azure");
     assert_eq!(plan["worker_count"], 2);
     assert_eq!(plan["grant_power"], false);
-    assert!(!run(&["--plan", "--provider", "aws"]).status.success());
+    for p in rbox_fleet::CLOUDS {
+        let out = run(&[
+            "--plan",
+            "--coordinator-provider",
+            p,
+            "--writer-provider",
+            "blaxel",
+            "--tester-provider",
+            "gcp",
+        ]);
+        assert!(out.status.success());
+        let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(plan["coordinator"], *p);
+        assert_eq!(plan["writer"], "blaxel");
+        assert_eq!(plan["tester"], "gcp");
+    }
+    assert!(!run(&["--plan", "--provider", "invalid"]).status.success());
     assert!(!run(&["--plan", "--agent", "claude"]).status.success());
     assert!(!run(&["--plan", "--grant-power"]).status.success());
     assert!(!run(&["--plan", "--minutes", "0"]).status.success());
@@ -527,4 +515,89 @@ esac
             .unwrap()
             .is_empty()
     );
+}
+
+fn register_test_workers(f: &Fixture) {
+    let path = f.0.path().join("rex");
+    fs::write(&path,r#"#!/bin/sh
+case "$*" in
+*"hosts --json") echo '{"hosts":[{"held":false,"host":{"host_id":"a","label":"a","endpoints":["ssh://a"]}},{"held":false,"host":{"host_id":"b","label":"b","endpoints":["ssh://b"]}}]}' ;;
+*"ssh://a api"*) echo '{"host_id":"a"}' ;;
+*"ssh://b api"*) echo '{"host_id":"b"}' ;;
+*"api call server.status") echo '{"host_id":"c"}' ;;
+*"window ls"*) echo '{"session_id":"session:c","windows":[{"window_id":"window:c"}]}' ;;
+*"block ls"*) echo '{"blocks":[{"block_id":"block:c","window_id":"window:c"}]}' ;;
+*"ls --json") echo '{"sessions":[{"session_id":"session:a"}]}' ;;
+*"new demo"*) echo '{"session_id":"session:c","initial_windows":[{"window_id":"window:c","block_ids":["block:c"]}]}' ;;
+*"block rename"*) exit 0 ;;
+*) exit 2 ;;
+esac
+"#).unwrap();
+    for (host, p) in [("a", "aws"), ("b", "gcp")] {
+        f.ok(&[
+            "fleet",
+            "register",
+            "--provider",
+            p,
+            "--region",
+            "west",
+            "--account",
+            "org",
+            "--host",
+            host,
+        ]);
+    }
+}
+
+#[test]
+fn registered_cloud_fleet_checks_identity_roles_and_reuse() {
+    let f = Fixture::new();
+    register_test_workers(&f);
+    f.ok(&[
+        "fleet",
+        "register",
+        "--coordinator",
+        "--provider",
+        "blaxel",
+        "--region",
+        "west",
+        "--account",
+        "org",
+    ]);
+    let git = f.0.path().join("git");
+    fs::write(
+        &git,
+        "#!/bin/sh\ncase \"$*\" in *init*) /bin/mkdir .git;; esac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut args = [
+        "fleet",
+        "launch",
+        "--project",
+        "demo",
+        "--provider",
+        "blaxel",
+        "--expect-coordinator",
+        "wrong",
+        "--writer",
+        "aws",
+        "--tester",
+        "gcp",
+        "--prepare-only",
+    ];
+    assert!(!f.run(&args).status.success());
+    args[7] = "c";
+    args[11] = "render";
+    assert!(!f.run(&args).status.success());
+    assert_eq!(f.ok(&["fleet", "list"]), serde_json::json!([]));
+    args[11] = "gcp";
+    let result = f.ok(&args);
+    assert_eq!(result["coordinator"], "blaxel");
+    assert_eq!(result["layout"], f.ok(&args)["layout"]);
+    let state = f.ok(&["fleet", "status", "demo/build"]);
+    assert_eq!(state["workers"]["writer"]["provider"], "aws");
+    assert_eq!(state["workers"]["tester"]["provider"], "gcp");
+    args.swap(9, 11);
+    assert!(!f.run(&args).status.success());
 }

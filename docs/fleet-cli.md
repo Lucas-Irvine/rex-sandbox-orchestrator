@@ -2,9 +2,38 @@
 
 The operator manages cloud accounts and machine lifecycle. The coordinator owns the fleet's Rex session, worker inventory and task ledger. A worker runs tasks in its own OS account. Never copy operator credentials to workers.
 
-## Quick start
+## Registered hosts
 
-Choose the coordinator host first. Select `local` to choose a tester on this computer, Azure, AWS or Google Cloud. Press Enter for the default Azure fleet. Its Rex server, Git checkout, project memory and Claude process stay there when your laptop disconnects. Start with three dedicated, enrolled Linux x86-64 hosts and working Bedrock identities. Follow the installation and enrollment steps below first. The wizard reuses these VMs. It does not create new VMs or grant model access.
+Run `rbox init` to choose the coordinator, writer and tester independently. The default is remote. Press Enter for Azure, or enter `aws`, `gcp`, `blaxel`, `sprites`, `render`, `vercel` or `freestyle`. Worker prompts default to your coordinator's cloud. Choosing local runs the single-tester workflow described below.
+
+A provider login alone gives you no worker capacity. The registered workflow uses three dedicated, already running machines. Each needs Rex, private SSH access with pinned host keys, and its own approved Bedrock launcher. The coordinator needs Git and the current `rbox-fleet` binary from `./scripts/install-coordinator.sh`. Workers need Linux x86-64 for the bundled runner. A [disposable provider trial](managed.md) does not enroll a persistent machine. Only use this workflow where the provider supports persistent machines and the required connections.
+
+Register the coordinator in Rex on your computer. On the coordinator, register both workers in Rex with one dedicated session each. Then bind their placement on the coordinator, replacing the sample labels, accounts and regions.
+
+```sh
+rbox-fleet register --coordinator --provider aws --account example --region us-east-1
+rbox-fleet register --host writer-vm --provider gcp --account example --region us-central1
+rbox-fleet register --host tester-vm --provider azure --account example --region westus2
+```
+
+On your computer, preview without contacting any host.
+
+```sh
+rbox init --project demo --coordinator control --coordinator-provider aws \
+  --writer-provider gcp --tester-provider azure --plan
+```
+
+Remove `--plan` to check the pinned server and confirm setup. Add `--prepare-only` to skip model launch. Placement uses free enrolled capacity and stops on ambiguous accounts, missing hosts or changed identities. There is no automatic provisioning or power management on this path. Keep the hosts online independently. Use explicit `--coordinator-provider azure` to use registered hosts even for an all-Azure fleet.
+
+## Rex command palette
+
+Run `rbox rex install` on the operator computer. It checks and reloads a managed section of your Rex config. `rbox rex remove` removes that section and leaves your sessions open. After moving the executable or upgrading rbox, rerun the installer.
+
+Open the command palette and search for **Rbox**. **Open Manager** reuses the Manager session and adds tabs for known accounts. Use **Open Provider** for other providers. Panels start with cached data. Press **r** then Enter to refresh. **New Project** opens the wizard. **New Fleet** creates a coordinator shell, and **Add Worker** allocates registered capacity. Enter the coordinator's Rex host label or `local` for these operations. **Sleep Workers** and **Wake Workers** require a dedicated Azure power configuration. **Accounts and Credits** refreshes permissions and balances without opening billing pages.
+
+## Azure with power controls
+
+Accept all three Azure defaults in the wizard to use managed power controls. Its Rex server, Git checkout, project memory and Claude process stay there when your laptop disconnects. Start with three dedicated, enrolled Linux x86-64 hosts and working Bedrock identities. Follow the installation and enrollment steps below first. The wizard reuses these VMs. It does not create new VMs or grant model access.
 
 ```sh
 rbox init --plan
