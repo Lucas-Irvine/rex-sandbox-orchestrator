@@ -7,6 +7,7 @@ mod live;
 mod managed;
 mod palette;
 mod private_vm;
+mod provider_fleets;
 mod status;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -32,7 +33,12 @@ enum Action {
     Rex(palette::Action),
     /// Show connected accounts, credit balances and expiry dates.
     Status(status::Options),
-    /// Choose a cloud and set up a Rex fleet or run a disposable compute test.
+    /// Show the fleet for each saved cloud provider without contacting it.
+    Fleets {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open or deploy the fleet for one provider.
     Init(init::Options),
     /// Show provider billing links and credit checks. Opens no browser unless requested.
     Billing(billing::Options),
@@ -196,6 +202,7 @@ fn main() -> Result<()> {
         Action::Init(_) => unreachable!(),
         Action::Login(_) | Action::Worker { .. } => unreachable!(),
         Action::Rex(a) => return palette::run(a),
+        Action::Fleets { json } => return provider_fleets::list(&dir, *json),
         Action::Status(o) => return status::run(&dir, o),
         Action::Providers { check } => return accounts::list(&dir, *check),
         Action::AzureLink {

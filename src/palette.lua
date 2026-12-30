@@ -88,32 +88,33 @@ action("connect","Connect Provider…",function()
   panel(p)
   return launch("Connect "..names[p],args)
 end)
-action("project","New Project…",function() return launch("New project",{"init"}) end)
-local function target()
-  local host=input("Coordinator Rex host","Registered label or local")
-  if not host then return end
-  local f=input("Fleet on "..host,"project/build")
-  return host,f
+local function fleet_picker(title,azure_only)
+  local items={}
+  for _,row in ipairs(run({bin,"fleets","--json"})) do
+    local p=row.provider
+    if names[p] and (not azure_only or (p=="azure" and row.action=="open")) then
+      table.insert(items,{id=p,title=names[p].."   ·   "..row.action,icon="server"})
+    end
+  end
+  if #items==0 then return end
+  return rex.ui.pick{title=title,items=items}
 end
-action("fleet","New Fleet…",function()
-  local host,f=target()
-  if f then return launch("New fleet",{"rex","manage",host,f,"create"}) end
-end)
-action("worker","Add Worker…",function()
-  local host,f=target()
-  if not f then return end
-  local p=pick()
-  if p then return launch("Add worker",{"rex","manage",host,f,"allocate",p}) end
+action("fleet","Open or Deploy Fleet…",function()
+  local p=fleet_picker("Choose a connected provider")
+  if p then return launch(names[p].." fleet",{"init","--provider",p}) end
 end)
 for _,key in ipairs({"sleep","wake"}) do
   local sleep=key=="sleep"
   local title=sleep and "Sleep Workers" or "Wake Workers"
   action(key,title.."…",function()
-    local host,f=target()
-    if not f then return end
-    local n=sleep and "0" or input("Azure worker count","2")
-    if not n then return end
-    local confirm=rex.ui.pick{title=title.." on "..host.." / "..f.." ("..n.." running, Azure billing applies)",items={{id="cancel",title="Cancel"},{id="apply",title=title}}}
-    if confirm=="apply" then return launch(title,{"rex","manage",host,f,"scale",n}) end
+    local p=fleet_picker(title,true)
+    if not p then return end
+    for _,row in ipairs(run({bin,"fleets","--json"})) do
+      if row.provider==p and row.action=="open" then
+        local n=sleep and "0" or "2"
+        local confirm=rex.ui.pick{title=title.." on "..names[p].." (Azure billing applies)",items={{id="cancel",title="Cancel"},{id="apply",title=title}}}
+        if confirm=="apply" then return launch(title,{"rex","manage",row.host,row.fleet,"scale",n}) end
+      end
+    end
   end)
 end

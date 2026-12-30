@@ -13,6 +13,9 @@ use std::{
 
 #[derive(clap::Args)]
 pub struct Options {
+    /// Reconfigure the saved fleet instead of opening it.
+    #[arg(long, conflicts_with_all=["compute_test","local_coordinator"])]
+    configure: bool,
     /// Run a disposable three-sandbox code handoff, then clean up. No model calls.
     #[arg(long,conflicts_with_all=["local_coordinator","coordinator","workers","grant_power","prepare_only","agent","yes","credit_receipt"])]
     compute_test: bool,
@@ -25,10 +28,10 @@ pub struct Options {
     /// Registered cloud for the remote coordinator. Defaults to Azure.
     #[arg(long, conflicts_with_all=["local_coordinator","provider"])]
     coordinator_provider: Option<String>,
-    /// Override the cloud for the writer. Defaults to the coordinator's cloud.
+    /// Writer override for disposable compute tests.
     #[arg(long, conflicts_with = "local_coordinator")]
     writer_provider: Option<String>,
-    /// Override the cloud for the tester. Defaults to the coordinator's cloud.
+    /// Tester override for disposable compute tests.
     #[arg(long, conflicts_with = "local_coordinator")]
     tester_provider: Option<String>,
     /// Coordinator Rex host label, or Azure workspace for managed power setup.
@@ -259,36 +262,10 @@ fn choose_host(o: &mut Options, prompt: impl Fn(&str, &str) -> Result<String>) -
         return Ok(());
     }
     if !o.local_coordinator {
-        eprintln!("Remote fleet      azure");
-        eprintln!("Compute test      aws  gcp  blaxel  freestyle  render  sprites  vercel");
-        eprintln!(
-            "Choose mixed to override placement. Mixing Azure with another cloud needs existing hosts."
-        );
         let host = match &o.coordinator_provider {
             Some(v) => v.clone(),
-            None => prompt(
-                "Fleet cloud (mixed for separate clouds, local for this computer)",
-                "azure",
-            )?,
+            None => prompt("Fleet provider (or local)", "azure")?,
         };
-        if host == "mixed" {
-            let c = prompt("Coordinator cloud", "azure")?;
-            rbox_fleet::cloud(&c)?;
-            for (role, target) in [
-                ("Writer cloud", &mut o.writer_provider),
-                ("Tester cloud", &mut o.tester_provider),
-            ] {
-                if target.is_none() {
-                    let v = prompt(role, &c)?;
-                    rbox_fleet::cloud(&v)?;
-                    if v != c {
-                        *target = Some(v);
-                    }
-                }
-            }
-            o.provider = Some(c);
-            return Ok(());
-        }
         if host != "local" {
             rbox_fleet::cloud(&host)?;
             o.provider = if o.coordinator_provider.is_none() {
@@ -337,7 +314,7 @@ pub(crate) fn coordinator_cmd(alias: &str, args: &[&str]) -> Result<Value> {
     Ok(serde_json::from_str(&data)?)
 }
 
-fn remote(o: &Options, project: &str, p: &str) -> Result<()> {
+fn remote(root: &Path, o: &Options, project: &str, p: &str) -> Result<()> {
     rbox_fleet::cloud(p)?;
     let writer = o.writer_provider.as_deref().unwrap_or(p);
     let tester = o.tester_provider.as_deref().unwrap_or(p);
@@ -409,6 +386,15 @@ fn remote(o: &Options, project: &str, p: &str) -> Result<()> {
             && (o.prepare_only || result["chat_block"].is_string()),
         "unexpected remote fleet result"
     );
+    crate::provider_fleets::Fleet {
+        project: project.into(),
+        host: host.clone(),
+        host_id: id,
+        account: cloud::text(scope, "account")?.into(),
+        hosted: false,
+        workers: vec![],
+    }
+    .save(root, p)?;
     if crate::live::connect_desktop(&host).is_err() {
         eprintln!("Select {host} in Rex");
     }
@@ -419,7 +405,34 @@ fn remote(o: &Options, project: &str, p: &str) -> Result<()> {
 
 pub fn run(root: &Path, mut o: Options) -> Result<()> {
     if io::stdin().is_terminal() {
-        choose_host(&mut o, ask)?;
+        let mut preferred = String::from("azure");
+        if o.provider.is_none()
+            && o.coordinator_provider.is_none()
+            && !o.plan
+            && !o.local_coordinator
+            && o.coordinator.is_none()
+        {
+            let rows = crate::provider_fleets::rows(root)?;
+            if let Some(row) = rows
+                .iter()
+                .find(|v| v["action"] == "open")
+                .or_else(|| rows.first())
+            {
+                preferred = cloud::text(row, "provider")?.to_string();
+            }
+            crate::provider_fleets::list(root, false)?;
+            eprintln!("Azure can deploy new VMs. Other clouds require linked Rex hosts.");
+        }
+        choose_host(&mut o, |label, default| {
+            ask(
+                label,
+                if default == "azure" {
+                    &preferred
+                } else {
+                    default
+                },
+            )
+        })?;
     }
     let provider = o
         .coordinator_provider
@@ -430,22 +443,85 @@ pub fn run(root: &Path, mut o: Options) -> Result<()> {
     if p != "local" {
         rbox_fleet::cloud(p)?;
     }
+    let persistent = !o.local_coordinator && p != "local" && !o.compute_test;
+    let mut _guard = None;
+    if persistent {
+        ensure!(
+            o.agent.as_deref() != Some("claude")
+                && o.profile.is_none()
+                && o.region.is_none()
+                && o.zone.is_none()
+                && o.workspace.is_none()
+                && o.credit_receipt.is_none(),
+            "these options require a local coordinator"
+        );
+        ensure!(
+            o.writer_provider.as_deref().is_none_or(|v| v == p)
+                && o.tester_provider.as_deref().is_none_or(|v| v == p),
+            "a fleet uses one provider. Cross-cloud diagnostics require --compute-test"
+        );
+        o.writer_provider = None;
+        o.tester_provider = None;
+        if !o.plan {
+            let dir = root.join("provider-fleets");
+            fs::create_dir_all(&dir)?;
+            let lock = fs::File::options()
+                .append(true)
+                .create(true)
+                .open(dir.join(format!("{p}.lock")))?;
+            lock.try_lock()
+                .context("another fleet operation is running for this provider")?;
+            _guard = Some(lock);
+        }
+        if let Some(f) = crate::provider_fleets::load(root, p)? {
+            let label = if f.hosted {
+                f.host.strip_prefix("rbox-").context("invalid workspace")?
+            } else {
+                &f.host
+            };
+            ensure!(
+                o.project.as_ref().is_none_or(|n| n == &f.project)
+                    && o.account.as_ref().is_none_or(|a| a == &f.account)
+                    && o.coordinator.as_deref().is_none_or(|v| v == label)
+                    && (o.workers.is_empty() || f.workers.is_empty() || o.workers == f.workers),
+                "{p} already has {}/build on {}. Run rbox init --provider {p} to open it",
+                f.project,
+                f.host
+            );
+            if f.hosted && !o.plan {
+                azure::hosted::ensure_awake(root, &f)?;
+            }
+            if !o.configure
+                && !o.grant_power
+                && !o.prepare_only
+                && o.minutes == 60
+                && o.coordinator.is_none()
+                && o.workers.is_empty()
+            {
+                return f.open(p, o.plan);
+            }
+            if !o.plan {
+                let (_, id) = rbox_fleet::remote_coordinator(&f.host)?;
+                ensure!(id == f.host_id, "saved coordinator changed");
+            }
+            o.coordinator = Some(label.into());
+            o.coordinator_provider = (!f.hosted).then(|| p.to_string());
+            o.account = Some(f.account);
+            if o.workers.is_empty() {
+                o.workers = f.workers;
+            }
+            o.project = Some(f.project);
+        }
+        if o.project.is_none() {
+            o.project = Some(format!("fleet-{p}"));
+        }
+    }
     let registered = o.coordinator_provider.is_some()
-        || o.writer_provider.is_some()
-        || o.tester_provider.is_some()
         || (!o.local_coordinator && !matches!(p, "azure" | "local"));
     let project = match o.project.clone() {
         Some(n) => n,
-        None if o.plan => "demo".into(),
-        None => {
-            let saved = crate::azure::hosted::defaults(root);
-            let default = if !registered && p == "azure" && !o.local_coordinator {
-                saved["project"].as_str().unwrap_or("demo")
-            } else {
-                "demo"
-            };
-            ask("Project name", default)?
-        }
+        None if o.plan || o.compute_test => "demo".into(),
+        None => ask("Project name", "demo")?,
     };
     ensure!(
         azure::valid(&project) && project != "default",
@@ -460,7 +536,7 @@ pub fn run(root: &Path, mut o: Options) -> Result<()> {
         && o.coordinator_provider.is_none()
         && o.coordinator.is_none()
         && o.workers.is_empty();
-    if o.compute_test || (fresh && roles.iter().all(|p| crate::managed::supports(p))) {
+    if o.compute_test {
         ensure!(
             !o.yes
                 && !o.prepare_only
@@ -480,13 +556,13 @@ pub fn run(root: &Path, mut o: Options) -> Result<()> {
             o.accept_compute_charges,
         );
     }
-    if registered && !(fresh && roles == ["azure"; 3]) {
+    if registered {
         if fresh && !o.plan {
             eprintln!(
-                "This combination needs an existing coordinator and workers with direct Rex links."
+                "No saved fleet on {p}. Link a coordinator and two workers on {p} to continue. A cloud login alone cannot deploy a persistent fleet here yet."
             );
         }
-        return remote(&o, &project, p);
+        return remote(root, &o, &project, p);
     }
     ensure!(
         matches!(p, "local" | "azure" | "aws" | "gcp"),

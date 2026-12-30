@@ -123,9 +123,9 @@ fn panel(page: &str) -> Result<()> {
         let mut args = status.clone();
         args.push(if refresh { "--refresh" } else { "--offline" });
         invoke(&args)?;
-        println!("  [r] Refresh    [b] Billing    [n] New project    [q] Close");
+        println!("  [r] Refresh    [b] Billing    [f] Open or deploy fleet    [q] Close");
         if manager {
-            println!("  [f] Local fleets    [i] Worker inventory");
+            invoke(&["fleets"])?;
         } else {
             println!("  [c] Connect account");
         }
@@ -144,9 +144,8 @@ fn panel(page: &str) -> Result<()> {
                 cmd.push("--open");
                 invoke(&cmd)?;
             }
-            "n" => invoke(&["init"])?,
-            "f" if manager => invoke(&["fleet", "list"])?,
-            "i" if manager => invoke(&["fleet", "inventory"])?,
+            "f" if manager => invoke(&["init"])?,
+            "f" => invoke(&["init", "--provider", page])?,
             "c" if !manager => {
                 let account = init::ask("Account, workspace or organization", "")?;
                 let mut cmd = vec!["login", page];

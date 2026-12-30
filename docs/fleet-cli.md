@@ -4,7 +4,7 @@ The operator manages cloud accounts and machine lifecycle. The coordinator owns 
 
 ## Registered hosts
 
-Choose one provider for all roles in `rbox init`. Use `mixed` for separate placement. Fresh Azure teams use the workflow below. Other fresh teams use the [compute test](managed.md). Mixing Azure with another cloud requires existing hosts.
+Run `rbox fleets` for an offline list of saved providers. Choose one in `rbox init`. The coordinator and both workers use that provider. Each operator profile remembers one fleet per provider, even with several accounts. Repeating setup verifies the saved host and worker placement before connecting. A conflicting project, account or coordinator stops setup. Use `--configure` to change settings on the same fleet. Existing independent Rex sessions stay untouched.
 
 To use machines you already manage, pass `--coordinator-provider` and your coordinator label. An enrolled host is a machine where Rex already runs, its identity has been verified, and its cloud placement is recorded.
 
@@ -14,15 +14,14 @@ Register the coordinator in Rex on your computer. On the coordinator, register b
 
 ```sh
 rbox-fleet register --coordinator --provider aws --account example --region us-east-1
-rbox-fleet register --host writer-vm --provider gcp --account example --region us-central1
-rbox-fleet register --host tester-vm --provider azure --account example --region westus2
+rbox-fleet register --host writer-vm --provider aws --account example --region us-east-1
+rbox-fleet register --host tester-vm --provider aws --account example --region us-east-1
 ```
 
 On your computer, preview without contacting any host.
 
 ```sh
-rbox init --project demo --coordinator control --coordinator-provider aws \
-  --writer-provider gcp --tester-provider azure --plan
+rbox init --project demo --coordinator control --coordinator-provider aws --plan
 ```
 
 Remove `--plan` to check the pinned server and confirm setup. Add `--prepare-only` to skip model launch. Placement uses free enrolled capacity and stops on ambiguous accounts, missing hosts or changed identities. There is no automatic provisioning or power management on this path. Keep the hosts online independently. Use explicit `--coordinator-provider azure` to use registered hosts even for an all-Azure fleet.
@@ -31,7 +30,7 @@ Remove `--plan` to check the pinned server and confirm setup. Add `--prepare-onl
 
 Run `rbox rex install` on the operator computer. It checks and reloads a managed section of your Rex config. `rbox rex remove` removes that section and leaves your sessions open. After moving the executable or upgrading rbox, rerun the installer.
 
-Open the command palette and search for **Rbox**. **Open Manager** reuses the Manager session and adds tabs for known accounts. Use **Open Provider** for other providers. Panels start with cached data. Press **r** then Enter to refresh. **New Project** opens the wizard. **New Fleet** creates a coordinator shell, and **Add Worker** allocates registered capacity. Enter the coordinator's Rex host label or `local` for these operations. **Sleep Workers** and **Wake Workers** require a dedicated Azure power configuration. **Accounts and Credits** refreshes permissions and balances without opening billing pages.
+Open the command palette and search for **Rbox**. **Open Manager** reuses the Manager session and adds tabs for known accounts. Use **Open Provider** for other providers. Panels start with cached data. Press **r** then Enter to refresh. **Open or Deploy Fleet** lists saved providers. Press **f** in a provider panel to open that cloud’s fleet or start setup. **Sleep Workers** and **Wake Workers** require a dedicated Azure power configuration. **Accounts and Credits** refreshes permissions and balances without opening billing pages.
 
 ## Azure with power controls
 
@@ -44,7 +43,7 @@ rbox init --project demo
 
 On macOS, the wizard checks Azure startup credits and requests approval for three small VMs in westus2, their disks, outbound addresses, Relay connections and scoped sender grants. It installs the Linux coordinator, links the workers and registers all three. First use needs Cargo and the Linux musl target through rustup. Run the same project again to retry interrupted setup. Resources are retained on failure. Scheduled VM shutdown leaves chargeable disks and network resources. Check the deployment groups in Azure before leaving them idle.
 
-Fresh machines open a coordinator shell. Configure [Bedrock identities, power permissions and billing windows](coordinator.md) before dispatch. Rerun setup with the same project to launch chat. The wizard remembers the last project and coordinator. Use `--coordinator` and `--workers` for existing machines.
+Fresh machines open a coordinator shell. Configure [Bedrock identities, power permissions and billing windows](coordinator.md) before dispatch. Rerun setup with `--configure` to launch chat. Opening a stopped coordinator prompts before starting the existing VM and checks Azure funding. Workers remain unchanged. The wizard remembers the last project and coordinator. Use `--coordinator` and `--workers` for existing machines.
 
 For automation, specify `--project demo --coordinator control --workers node-a,node-b --account "$SUBSCRIPTION" --yes`. Use `--prepare-only` to skip chat. Use `--grant-power` only after reviewing the two VM scopes. Otherwise noninteractive setup expects permissions to exist. Use `--minutes 120` to allow two hours of starts. This does not extend model authorization.
 

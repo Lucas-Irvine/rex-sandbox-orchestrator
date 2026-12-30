@@ -384,7 +384,7 @@ fn hosted_by_default_and_never_falls_back() {
         "sprites",
         "render",
     ] {
-        let out = run(&["--plan", "--provider", p]);
+        let out = run(&["--compute-test", "--plan", "--provider", p]);
         assert!(out.status.success());
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         for role in ["coordinator", "writer", "tester"] {
@@ -399,6 +399,7 @@ fn hosted_by_default_and_never_falls_back() {
     }
     let out = run(&[
         "--plan",
+        "--compute-test",
         "--provider",
         "blaxel",
         "--tester-provider",
@@ -415,21 +416,19 @@ fn hosted_by_default_and_never_falls_back() {
             .success()
     );
     for p in rbox_fleet::CLOUDS {
-        let out = run(&[
-            "--plan",
-            "--coordinator-provider",
-            p,
-            "--writer-provider",
-            "blaxel",
-            "--tester-provider",
-            "gcp",
-        ]);
+        let out = run(&["--plan", "--coordinator-provider", p]);
         assert!(out.status.success());
         let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(plan["coordinator"], *p);
-        assert_eq!(plan["writer"], "blaxel");
-        assert_eq!(plan["tester"], "gcp");
+        for role in ["coordinator", "writer", "tester"] {
+            assert_eq!(plan[role], *p);
+        }
+        assert_eq!(plan["fleet"], format!("fleet-{p}/build"));
     }
+    assert!(
+        !run(&["--plan", "--provider", "aws", "--tester-provider", "gcp"])
+            .status
+            .success()
+    );
     assert!(!run(&["--plan", "--provider", "invalid"]).status.success());
     assert!(!run(&["--plan", "--agent", "claude"]).status.success());
     assert!(!run(&["--plan", "--grant-power"]).status.success());
@@ -642,4 +641,59 @@ fn registered_cloud_fleet_checks_identity_roles_and_reuse() {
     assert_eq!(state["workers"]["tester"]["provider"], "gcp");
     args.swap(9, 11);
     assert!(!f.run(&args).status.success());
+}
+
+#[test]
+fn one_saved_fleet_per_provider_reopens_and_refuses_replacement() {
+    let f = Fixture::new();
+    let h = f.0.path();
+    let root = h.join(".local/share/rbox");
+    fs::create_dir_all(root.join("provider-fleets")).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(root.join("accounts")).unwrap();
+    for account in ["one", "two"] {
+        fs::write(
+            root.join(format!("accounts/aws-{account}.json")),
+            serde_json::json!({"provider":"aws","account":account}).to_string(),
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("provider-fleets/aws"),
+        r#"{"host":"control","host_id":"remote","project":"demo","account":"one","hosted":false}"#,
+    )
+    .unwrap();
+    let rows = f.ok(&["fleets", "--json"]);
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["accounts"], 2);
+    assert_eq!(rows[0]["action"], "open");
+    let plan = f.ok(&["init", "--provider", "aws", "--plan"]);
+    assert_eq!(plan["new_vm"], false);
+    assert_eq!(plan["fleet"], "demo/build");
+    for flag in ["--project", "--account", "--coordinator"] {
+        assert!(
+            !f.run(&["init", "--provider", "aws", "--plan", flag, "two"])
+                .status
+                .success()
+        );
+    }
+    fs::write(h.join("rex"),r#"#!/bin/sh
+case "$*" in
+ *"hosts --json") echo '{"hosts":[{"held":false,"host":{"label":"control","endpoints":["ssh://control"],"host_id":"remote"}}]}' ;;
+ *ssh://control*server.status*) echo '{"host_id":"remote"}' ;;
+ *server.status*) echo '{"host_id":"operator"}' ;;
+ *) exit 1 ;;
+esac
+"#).unwrap();
+    for provider in ["aws", "gcp"] {
+        let state = serde_json::json!({"name":"demo/build","workers":{"writer":{"provider":"aws"},"tester":{"provider":provider}}});
+        fs::write(h.join("ssh"),format!("#!/bin/sh\ncase \"$*\" in *'status demo/build') echo '{state}' ;; *) exit 1;; esac\n")).unwrap();
+        let out = f.run(&["init", "--provider", "aws"]);
+        assert_eq!(
+            out.status.success(),
+            provider == "aws",
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

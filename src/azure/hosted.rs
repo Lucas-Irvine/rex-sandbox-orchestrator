@@ -496,6 +496,15 @@ pub fn setup(root: &Path, project: &str, mut o: Options) -> Result<()> {
         }
         eprintln!("Rex → {host} → {project} → build → Coordinator shell");
     }
+    crate::provider_fleets::Fleet {
+        project: project.into(),
+        host: host.clone(),
+        host_id: pool.coordinator.clone(),
+        account: sub.into(),
+        hosted: true,
+        workers,
+    }
+    .save(root, "azure")?;
     cloud::write(
         &root.join("hosted-defaults"),
         serde_json::to_vec(&json!({"project":project,"coordinator":c}))?,
@@ -557,4 +566,60 @@ fn install_idle(root: &Path, host: &str, pool: &Pool, vm: &Value, ids: &[String]
         .context("timer installed, verify remaining Azure schedules")?;
     }
     Ok(())
+}
+
+/// Only the pinned, operator-owned coordinator can be started here.
+pub(crate) fn ensure_awake(root: &Path, fleet: &crate::provider_fleets::Fleet) -> Result<()> {
+    let name = fleet
+        .host
+        .strip_prefix("rbox-")
+        .context("invalid coordinator")?;
+    let b = operator::workspace(root, name)?.binding;
+    ensure!(
+        b.host_id == fleet.host_id && b.resource_id.split('/').nth(2) == Some(&fleet.account),
+        "saved Azure identity changed"
+    );
+    let vm = az(&["vm", "get-instance-view", "--ids", &b.resource_id])?;
+    ensure!(
+        vm["vmId"] == b.vm_id && text(&vm, "id")?.eq_ignore_ascii_case(&b.resource_id),
+        "Azure VM replaced"
+    );
+    let power = vm["instanceView"]["statuses"]
+        .as_array()
+        .context("missing power status")?
+        .iter()
+        .filter_map(|v| v["code"].as_str())
+        .find_map(|s| s.strip_prefix("PowerState/"))
+        .context("missing power state")?;
+    if power == "running" {
+        return Ok(());
+    }
+    ensure!(
+        matches!(power, "deallocated" | "stopped"),
+        "coordinator is {power}. Retry after the transition"
+    );
+    ensure!(
+        root.join(&b.label).join("owned").is_file(),
+        "wake externally managed coordinator in Azure"
+    );
+    eprintln!(
+        "{} is {power}. Starting it incurs Azure charges until shutdown. Workers remain unchanged.",
+        b.label
+    );
+    ensure!(
+        init::ask("Wake this coordinator? Type yes", "no")? == "yes",
+        "left coordinator stopped"
+    );
+    super::setup::funding(&fleet.account)?;
+    az(&["vm", "start", "--ids", &b.resource_id])?;
+    for _ in 0..30 {
+        if crate::live::check(&b.label, &b.resource_id, Some(&b)).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+    anyhow::bail!(
+        "{} started but Relay is unavailable. Check running costs in Azure",
+        b.label
+    )
 }

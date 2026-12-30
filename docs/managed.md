@@ -12,11 +12,11 @@ Start on the operator. `rbox providers` shows the transport and the highest test
 
 ## Three-machine compute test
 
-Choose a single cloud in `rbox init`, or select `mixed` and override the writer or tester. Preview the placement offline.
+Use `--compute-test` for disposable diagnostics. Only these tests can override individual worker providers. Preview the placement offline.
 
 ```sh
-rbox init --provider freestyle --plan
-rbox init --provider blaxel --tester-provider freestyle --plan
+rbox init --compute-test --provider freestyle --plan
+rbox init --compute-test --provider blaxel --tester-provider freestyle --plan
 ```
 
 Remove `--plan` to sign in and review the selected accounts. Use dedicated accounts without inherited secrets. Confirm charges only after reviewing coverage. AWS and Google Cloud additionally require a [private credit receipt](private-vm.md) per generated VM target. For explicit automation on managed providers, `--compute-test --accept-compute-charges` accepts charges even when credits cannot be verified. It does not waive VM receipts.
