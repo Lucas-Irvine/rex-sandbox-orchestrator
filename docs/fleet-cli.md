@@ -4,7 +4,9 @@ The operator manages cloud accounts and machine lifecycle. The coordinator owns 
 
 ## Registered hosts
 
-Run `rbox init` to choose the coordinator, writer and tester independently. The default is remote. Press Enter for Azure, or enter `aws`, `gcp`, `blaxel`, `sprites`, `render`, `vercel` or `freestyle`. Worker prompts default to your coordinator's cloud. Choosing local runs the single-tester workflow described below.
+Choose one provider for all roles in `rbox init`. Use `mixed` for separate placement. Fresh Azure teams use the workflow below. Other fresh teams use the [compute test](managed.md). Mixing Azure with another cloud requires existing hosts.
+
+To use machines you already manage, pass `--coordinator-provider` and your coordinator label. An enrolled host is a machine where Rex already runs, its identity has been verified, and its cloud placement is recorded.
 
 A provider login alone gives you no worker capacity. The registered workflow uses three dedicated, already running machines. Each needs Rex, private SSH access with pinned host keys, and its own approved Bedrock launcher. The coordinator needs Git and the current `rbox-fleet` binary from `./scripts/install-coordinator.sh`. Workers need Linux x86-64 for the bundled runner. A [disposable provider trial](managed.md) does not enroll a persistent machine. Only use this workflow where the provider supports persistent machines and the required connections.
 
@@ -33,14 +35,16 @@ Open the command palette and search for **Rbox**. **Open Manager** reuses the Ma
 
 ## Azure with power controls
 
-Accept all three Azure defaults in the wizard to use managed power controls. Its Rex server, Git checkout, project memory and Claude process stay there when your laptop disconnects. Start with three dedicated, enrolled Linux x86-64 hosts and working Bedrock identities. Follow the installation and enrollment steps below first. The wizard reuses these VMs. It does not create new VMs or grant model access.
+Press Enter for Azure. Preview a fresh project before signing in.
 
 ```sh
-rbox init --plan
-rbox init
+rbox init --project demo --plan
+rbox init --project demo
 ```
 
-Choose a project and your three workspaces. The wizard remembers the last project and coordinator. It verifies their Azure subscription, VM identities, worker sizes and Rex enrollment, then installs the Linux coordinator. First use needs Cargo and the Linux musl target through rustup. Open **PROJECT → build → Coordinator chat** on the remote host. Check the [power permissions and billing windows](coordinator.md) before dispatch.
+On macOS, the wizard checks Azure startup credits and requests approval for three small VMs in westus2, their disks, outbound addresses, Relay connections and scoped sender grants. It installs the Linux coordinator, links the workers and registers all three. First use needs Cargo and the Linux musl target through rustup. Run the same project again to retry interrupted setup. Resources are retained on failure. Scheduled VM shutdown leaves chargeable disks and network resources. Check the deployment groups in Azure before leaving them idle.
+
+Fresh machines open a coordinator shell. Configure [Bedrock identities, power permissions and billing windows](coordinator.md) before dispatch. Rerun setup with the same project to launch chat. The wizard remembers the last project and coordinator. Use `--coordinator` and `--workers` for existing machines.
 
 For automation, specify `--project demo --coordinator control --workers node-a,node-b --account "$SUBSCRIPTION" --yes`. Use `--prepare-only` to skip chat. Use `--grant-power` only after reviewing the two VM scopes. Otherwise noninteractive setup expects permissions to exist. Use `--minutes 120` to allow two hours of starts. This does not extend model authorization.
 

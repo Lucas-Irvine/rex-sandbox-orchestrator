@@ -49,6 +49,33 @@ fn probe(p: &str, fail: &str) {
             Value::Null
         }
     };
+    if p == "handoff" {
+        let result = run(
+            &[
+                "init",
+                "--project",
+                "demo",
+                "--provider",
+                "freestyle",
+                "--compute-test",
+                "--accept-compute-charges",
+            ],
+            fail == "fleet",
+        );
+        assert_eq!(
+            fs::read_to_string(home.join("deleted"))
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+        if fail == "fleet" {
+            assert_eq!(result["cleanup_confirmed"], true);
+            assert_eq!(result["rex_hosts"], 3);
+            assert_eq!(result["review"], "passed");
+        }
+        return;
+    }
     run(&["login", p, "--account", "demo"], true);
     let mut args = vec!["trial", "--provider", p, "--account", "demo"];
     match p {
@@ -97,4 +124,10 @@ fn mismatches() {
     probe("render", "workspace");
     probe("freestyle", "change");
     probe("render", "cleanup");
+}
+
+#[test]
+fn fleet_cleanup_after_success_and_failed_review() {
+    probe("handoff", "fleet");
+    probe("handoff", "fleet-wrong");
 }

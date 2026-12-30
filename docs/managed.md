@@ -10,6 +10,21 @@ Start on the operator. `rbox providers` shows the transport and the highest test
 | Blaxel | bl | Workspace | 1024 MiB, default network, 10 min deletion policy |
 | Fly Sprites | fly | Organization | Provider defaults, no hard TTL |
 
+## Three-machine compute test
+
+Choose a single cloud in `rbox init`, or select `mixed` and override the writer or tester. Preview the placement offline.
+
+```sh
+rbox init --provider freestyle --plan
+rbox init --provider blaxel --tester-provider freestyle --plan
+```
+
+Remove `--plan` to sign in and review the selected accounts. Use dedicated accounts without inherited secrets. Confirm charges only after reviewing coverage. AWS and Google Cloud additionally require a [private credit receipt](private-vm.md) per generated VM target. For explicit automation on managed providers, `--compute-test --accept-compute-charges` accepts charges even when credits cannot be verified. It does not waive VM receipts.
+
+Three temporary Rex servers run a synthetic job. The coordinator chooses the task, the writer returns a shell function, the tester runs it and the coordinator reviews the result. The operator relays the artifacts, checks that each host and session survived a reconnect, then requests cleanup even on task failure. Keep the operator online and verify resource deletion if interrupted. No AI model is called.
+
+The live mixed test used Blaxel for coordination and writing and Freestyle for testing. Other combinations are experimental. This test does not create a persistent chat.
+
 ## Offline plans
 
 ```sh
@@ -32,7 +47,7 @@ The probe requests an ephemeral VM without Internet or automatic restart. It cop
 
 Review the exact plan using the [private receipt format](private-vm.md). Replace `--plan` with `--credit-receipt "$RECEIPT"` on the same command. Keep the receipt outside the checkout. It is an operator assertion and cannot enforce a spending cap. A successful identity check says nothing about grant eligibility. No paid fallback is supported.
 
-The probe creates a randomly named sandbox. It verifies the stable Linux amd64 Rex download on the operator. Rust verifies and extracts the binary locally. Freestyle and Render receive a copy, Sprites and Vercel receive the executable on stdin and Blaxel downloads the matching archive with curl and extracts it with unzip. Every guest checks the executable digest. The guest requires a POSIX shell, sha256sum, nohup and a writable executable /tmp. Root images also require useradd and runuser so the server can run as an unprivileged user. Rex listens on a private Unix socket. The probe creates a session and runs a block that writes a unique result. A second provider exec checks the host ID, session ID and result. The probe then requests teardown and checks inventory or waits for destruction.
+The probe creates a randomly named sandbox. It verifies the stable Linux amd64 Rex download on the operator. Rust verifies and extracts the binary locally. Freestyle and Render receive a copy, Sprites and Vercel receive the executable on stdin and Blaxel downloads the matching archive using curl, wget or Python and extracts it with unzip or Python. Every guest checks the executable digest. The guest requires a POSIX shell, sha256sum, nohup and a writable executable /tmp. Root images also require useradd or adduser and runuser or su so the server can run as an unprivileged user. Rex listens on a private Unix socket. The probe creates a session and runs a block that writes a unique result. A second provider exec checks the host ID, session ID and result. The probe then requests teardown and checks inventory or waits for destruction.
 
 These adapters are experimental. A successful reconnect proves continuity across two commands. It does not establish a durable desktop transport, recovery after suspension, agent credential renewal or enrollment as a worker. The host and session disappear at teardown. Never give these probes a project checkout, personal credentials or a model key.
 

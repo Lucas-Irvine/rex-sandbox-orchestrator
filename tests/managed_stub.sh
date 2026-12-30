@@ -2,6 +2,30 @@
 set -eu
 bin=${0##*/}
 fail=$(/bin/cat "$HOME/failure")
+case "$fail:$bin $*" in
+  fleet*:freestyle" vm create "*)
+    for arg; do case "$arg" in rbox-*) n=$arg;; esac; done
+    printf '{"slug":"%s","id":"vm-%s","autoDeleteSeconds":0,"idleTimeoutSeconds":300}\n' "$n" "$n"; exit 0 ;;
+  fleet*:freestyle" vm fs "*) exit 0 ;;
+  fleet*:freestyle" vm delete "*)
+    echo "$*" >> "$HOME/deleted"; exit 0 ;;
+  fleet*:freestyle" vm exec "*)
+    while [ "$1" != "--" ]; do shift; done
+    shift 4
+    case "$1" in
+      rbox) n=$3; raw="{\"host_id\":\"$n\"}{\"sessions\":[{\"label\":\"$n\",\"session_id\":\"abc\"}]}\"$n\"" ;;
+      handoff)
+        v=${4#v}
+        case "$3" in
+          plan) raw=$v ;;
+          write) raw='double() { echo $(($1 * 2)); }' ;;
+          test) raw=$((v*2)) ;;
+          review) raw=passed; if [ "$fail" = fleet-wrong ]; then raw=failed; fi ;;
+        esac ;;
+    esac
+    esc=$(printf %s "$raw"|/usr/bin/sed 's/"/\\"/g')
+    echo "{\"statusCode\":0,\"stdout\":\"$esc\"}"; exit 0 ;;
+esac
 case "$bin $*" in
   "curl "*"-o "*) while [ "$1" != -o ]; do shift; done; /bin/cp "$HOME/zip" "$2" ;;
   "curl "*) /bin/cat "$HOME/manifest" ;;

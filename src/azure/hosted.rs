@@ -119,16 +119,155 @@ pub fn defaults(root: &Path) -> Value {
         .and_then(|d| serde_json::from_slice(&d).ok())
         .unwrap_or(Value::Null)
 }
-pub fn setup(root: &Path, project: &str, o: &Options) -> Result<()> {
+fn install(host: &str, binary: &Path) -> Result<()> {
+    let script = r#"set -eu
+umask 077
+mkdir -p ~/.local/bin
+cd ~/.local/bin
+tmp=$(mktemp .rbox-fleet.XXXXXX)
+trap 'rm -f "$tmp"' EXIT
+cat > "$tmp"
+chmod 700 "$tmp"
+"./$tmp" --help >/dev/null
+mv "$tmp" rbox-fleet"#;
+    send(host, script, binary)?;
+    Ok(())
+}
+fn names_for(project: &str) -> [String; 3] {
+    let digest = cloud::sha(project.as_bytes());
+    ["control", "a", "b"].map(|role| format!("f{}-{role}", &digest[..10]))
+}
+
+fn provision(root: &Path, project: &str, sub: &str, o: &mut Options) -> Result<()> {
+    let names = names_for(project);
+    let [control, a, b] = &names;
+    let dir = root.join("auto");
+    fs::create_dir_all(&dir)?;
+    let _lock = fs::File::options()
+        .append(true)
+        .create(true)
+        .open(dir.join(format!("{project}.lock")))?;
+    _lock.try_lock().context("project setup already running")?;
+    let journal = dir.join(project);
+    let expected = json!({"project":project,"subscription":sub,"names":names});
+    if journal.try_exists()? {
+        let saved: Value = serde_json::from_reader(fs::File::open(&journal)?)?;
+        ensure!(
+            saved == expected,
+            "project already belongs to a different subscription"
+        );
+    } else {
+        for n in &names {
+            ensure!(
+                !root.join(format!("{n}.json")).try_exists()?
+                    && !root.join(format!("rbox-{n}")).try_exists()?,
+                "workspace {n} already exists"
+            );
+        }
+    }
+    super::setup::funding(sub)?;
+    eprintln!("Azure {sub} • westus2 • {}", names.join(", "));
+    eprintln!(
+        "Create or resume three D2s_v5 VMs with disks, outbound IPs and Relay. Grant the coordinator Relay sender access to these workers. Scheduled shutdown in about two hours leaves billable resources. Setup failures retain machines for retry."
+    );
+    eprintln!(
+        "New hosts open a coordinator shell. Chat needs separately configured Bedrock access."
+    );
+    ensure!(
+        init::ask("Approve provisioning and Relay links? Type yes", "no")? == "yes",
+        "cancelled"
+    );
+    let binary = init::linux(root, true)?;
+    cloud::write(&journal, serde_json::to_vec(&expected)?)?;
+    for n in &names {
+        let label = format!("rbox-{n}");
+        let plan = root.join(&label).join("plan");
+        if plan.try_exists()? {
+            let saved: Value = serde_json::from_reader(fs::File::open(&plan)?)?;
+            ensure!(
+                saved["subscription"] == sub && saved["label"] == label,
+                "unexpected workspace plan"
+            );
+        }
+        if !root.join(format!("{n}.json")).try_exists()? {
+            init::cli(&[
+                "create",
+                n,
+                "--provider",
+                "azure",
+                "--headless",
+                "--account",
+                sub,
+            ])?;
+        } else {
+            init::cli(&["open", n])?;
+        }
+        let binding = operator::workspace(root, n)?.binding;
+        ensure!(
+            binding.label == label
+                && binding.resource_id.split('/').nth(2) == Some(sub)
+                && root.join(&label).join("owned").is_file(),
+            "unexpected machine"
+        );
+        crate::live::check(&label, &binding.resource_id, Some(&binding))?;
+        if n == control {
+            install(&label, &binary)?;
+        }
+    }
+    let host = format!("rbox-{control}");
+    let args = [
+        "worker",
+        "register",
+        "--on",
+        &host,
+        "--provider",
+        "azure",
+        "--account",
+        sub,
+        "--region",
+        "westus2",
+    ];
+    init::cli(&args)?;
+    for (worker, port) in [(a, "25201"), (b, "25202")] {
+        init::cli(&["azure-link", control, worker, "--port", port])?;
+        let label = format!("rbox-{worker}");
+        init::cli(&[args.as_slice(), &["--host", &label]].concat())?;
+    }
+    o.coordinator = Some(control.clone());
+    o.workers = vec![a.clone(), b.clone()];
+    Ok(())
+}
+pub fn setup(root: &Path, project: &str, mut o: Options) -> Result<()> {
     let fleet = format!("{project}/build");
+    let saved = defaults(root);
+    if saved["project"] == project
+        && o.coordinator.is_none()
+        && o.workers.is_empty()
+        && root.join("auto").join(project).is_file()
+    {
+        let [c, a, b] = names_for(project);
+        if saved["coordinator"] == c {
+            o.coordinator = Some(c);
+            o.workers = vec![a, b];
+        }
+    }
+    let auto = o.coordinator.is_none() && o.workers.is_empty() && saved["project"] != project;
+    if auto && o.plan {
+        let [c, a, b] = names_for(project);
+        o.coordinator = Some(c);
+        o.workers = vec![a, b];
+    }
     if o.plan {
         println!(
             "{}",
-            json!({"fleet":fleet,"coordinator":"azure","workspace":o.coordinator,"workers":o.workers,"worker_count":2,"new_vm":false,"requires":"enrolled Azure coordinator, two dedicated workers, Bedrock identities","minutes":o.minutes,"grant_power":o.grant_power,"idle_shutdown":o.idle_shutdown,"chat":!o.prepare_only})
+            json!({"fleet":fleet,"coordinator":"azure","workspace":o.coordinator,"workers":o.workers,"worker_count":2,"new_vm":auto,"vm_count":if auto {3}else{0},"requires":if auto {"macOS, Azure startup credits, Relay sender grants. Bedrock setup required separately for chat"}else{"existing Azure fleet and Bedrock identities"},"minutes":o.minutes,"grant_power":o.grant_power,"idle_shutdown":o.idle_shutdown,"chat":!auto && !o.prepare_only})
         );
         return Ok(());
     }
-    eprintln!("Hosted Azure fleet. Choose an enrolled coordinator and two dedicated workers.");
+    ensure!(
+        !auto || !o.yes,
+        "fresh provisioning requires interactive confirmation. Use --plan to preview"
+    );
     let mut login = vec!["login", "azure"];
     if let Some(account) = &o.account {
         login.extend(["--account", account]);
@@ -139,6 +278,9 @@ pub fn setup(root: &Path, project: &str, o: &Options) -> Result<()> {
         o.account.as_deref().is_none_or(|a| a == sub),
         "account mismatch"
     );
+    if auto {
+        provision(root, project, sub, &mut o)?;
+    }
     let list = init::cli(&["list"])?;
     let names: Vec<_> = list
         .as_array()
@@ -153,7 +295,6 @@ pub fn setup(root: &Path, project: &str, o: &Options) -> Result<()> {
         "enroll a coordinator and two dedicated Azure workers first (docs/fleet-cli.md)"
     );
     eprintln!("Azure workspaces: {}", names.join(", "));
-    let saved = defaults(root);
     let suggested = saved["coordinator"]
         .as_str()
         .filter(|n| names.contains(n))
@@ -288,10 +429,21 @@ pub fn setup(root: &Path, project: &str, o: &Options) -> Result<()> {
         o.minutes
     );
     ensure!(
-        o.yes || init::ask("Enable hosted fleet? Type yes", "no")? == "yes",
+        auto || o.yes || init::ask("Enable hosted fleet? Type yes", "no")? == "yes",
         "cancelled"
     );
-    let binary = init::linux(root, true)?;
+    if !o.prepare_only
+        && root.join("auto").join(project).is_file()
+        && names_for(project)[0] == c
+        && operator::ssh(
+            host,
+            "test -x ~/.local/bin/claude && test -r ~/.config/rex-bedrock/federation.json",
+        )
+        .is_err()
+    {
+        o.prepare_only = true;
+        eprintln!("Bedrock is not configured. Preparing a shell without model access.");
+    }
     if !o.prepare_only {
         operator::ssh(host,"test -x ~/.local/bin/claude && ~/.local/bin/rex-credentials --check >/dev/null && test -r ~/.config/rex-bedrock/federation.json && (test -x ~/.local/bin/claude-bedrock || test -x ~/.local/bin/claude-azure)").context("configure Bedrock on the coordinator before launching chat")?;
     }
@@ -309,16 +461,9 @@ pub fn setup(root: &Path, project: &str, o: &Options) -> Result<()> {
     if o.idle_shutdown {
         grant(sub, principal, &control.resource_id, true)?;
     }
-    let script = r#"set -eu
-umask 077
-cd ~/.local/bin
-tmp=$(mktemp .rbox-fleet.XXXXXX)
-trap 'rm -f "$tmp"' EXIT
-cat > "$tmp"
-chmod 700 "$tmp"
-"./$tmp" --help >/dev/null
-mv "$tmp" rbox-fleet"#;
-    send(host, script, &binary)?;
+    if !auto {
+        install(host, &init::linux(root, true)?)?;
+    }
     pool.until =
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + u64::from(o.minutes) * 60;
     let file = tempfile::NamedTempFile::new_in(root)?;
@@ -332,7 +477,8 @@ mv "$tmp" rbox-fleet"#;
     .context(
         "check VM power role propagation, fleet ownership, idle workers, Bedrock policy and clean project on coordinator",
     )?;
-    let result: Value = serde_json::from_str(&out)?;
+    let mut result: Value = serde_json::from_str(&out)?;
+    result["chat_ready"] = json!(!o.prepare_only && result["chat_block"].is_string());
     if o.idle_shutdown {
         ids.push(control.resource_id.clone());
         install_idle(root, host, &pool, &vm, &ids)?;
@@ -343,6 +489,12 @@ mv "$tmp" rbox-fleet"#;
             eprintln!("Connect Rex to {}", control.endpoint);
         }
         eprintln!("Rex → {host} → {project} → build → Coordinator chat");
+    }
+    if auto && o.prepare_only {
+        if crate::live::connect_desktop(host).is_err() {
+            eprintln!("Connect Rex to {}", control.endpoint);
+        }
+        eprintln!("Rex → {host} → {project} → build → Coordinator shell");
     }
     cloud::write(
         &root.join("hosted-defaults"),

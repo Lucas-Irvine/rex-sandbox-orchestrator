@@ -372,6 +372,48 @@ fn hosted_by_default_and_never_falls_back() {
     assert_eq!(plan["coordinator"], "azure");
     assert_eq!(plan["worker_count"], 2);
     assert_eq!(plan["grant_power"], false);
+    assert_eq!(plan["vm_count"], 3);
+    assert_eq!(plan["chat"], false);
+    assert_ne!(plan["workers"][0], plan["workers"][1]);
+    for p in [
+        "aws",
+        "gcp",
+        "blaxel",
+        "freestyle",
+        "vercel",
+        "sprites",
+        "render",
+    ] {
+        let out = run(&["--plan", "--provider", p]);
+        assert!(out.status.success());
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        for role in ["coordinator", "writer", "tester"] {
+            assert_eq!(v["roles"][role], p);
+        }
+        assert_eq!(
+            v["vm_receipts"],
+            if matches!(p, "aws" | "gcp") { 3 } else { 0 }
+        );
+        assert_eq!(v["disposable"], true);
+        assert_eq!(v["created"], false);
+    }
+    let out = run(&[
+        "--plan",
+        "--provider",
+        "blaxel",
+        "--tester-provider",
+        "freestyle",
+    ]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v["roles"],
+        serde_json::json!({"coordinator":"blaxel","writer":"blaxel","tester":"freestyle"})
+    );
+    assert!(
+        !run(&["--provider", "blaxel", "--project", "demo"])
+            .status
+            .success()
+    );
     for p in rbox_fleet::CLOUDS {
         let out = run(&[
             "--plan",

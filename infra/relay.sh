@@ -4,6 +4,10 @@ set -eu
 case "${1:-}" in ''|*[!a-z0-9-]*) exit 2;; esac
 cloud-init status --wait >/dev/null || test "$?" = 2
 id worker
+if ! command -v git >/dev/null; then
+    apt-get -q update
+    DEBIAN_FRONTEND=noninteractive apt-get -y -q install --no-install-recommends git
+fi
 echo "HOSTKEY $(cat /etc/ssh/ssh_host_ed25519_key.pub)"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

@@ -90,7 +90,13 @@ pub fn valid(name: &str) -> bool {
 mod operator;
 mod setup;
 pub use operator::{Window, link, window};
-pub fn create(root: &Path, name: &str, size: &str, continuous: bool) -> Result<(String, String)> {
+pub fn create(
+    root: &Path,
+    name: &str,
+    size: &str,
+    continuous: bool,
+    expected: Option<&str>,
+) -> Result<(String, String)> {
     ensure!(
         cfg!(target_os = "macos"),
         "Azure creation currently needs macOS launchd"
@@ -105,6 +111,10 @@ pub fn create(root: &Path, name: &str, size: &str, continuous: bool) -> Result<(
     let sub = account["subscription"]
         .as_str()
         .context("subscription missing")?;
+    ensure!(
+        expected.is_none_or(|a| a == sub),
+        "Azure subscription changed"
+    );
     ensure!(
         identity(Some(sub))? == account,
         "Azure account changed. Run rbox login azure"

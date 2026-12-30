@@ -5,10 +5,17 @@ phase=$1 name=$2 digest=$3 source=$4 archive_sha=$5
 base="/tmp/$name"
 if [ "$(id -u)" = 0 ]; then
     if [ "$phase" = start ]; then
-        useradd -m -s /bin/sh rexprobe
+        if command -v useradd >/dev/null; then
+            useradd -m -s /bin/sh rexprobe
+        else
+            adduser -D -s /bin/sh rexprobe
+        fi
         if [ "$source" = copy ]; then chown rexprobe "$base.bin"; fi
     fi
-    exec runuser -u rexprobe -- sh -c "$6" rbox "$@"
+    if command -v runuser >/dev/null; then
+        exec runuser -u rexprobe -- sh -c "$6" rbox "$@"
+    fi
+    exec su -s /bin/sh -c 'exec sh -c "$6" rbox "$@"' rexprobe rbox "$@"
 fi
 if [ "$phase" = start ]; then
     mkdir -m 700 "$base"
@@ -17,9 +24,19 @@ if [ "$phase" = start ]; then
         copy) cat "$base.bin" > rex ;;
         pipe) cat > rex ;;
         https://blob.superlogical.com/*)
-            curl --proto '=https' --max-time 60 -fsSL "$source" -o rex.zip
+            if command -v curl >/dev/null; then
+                curl --proto '=https' --max-time 60 -fsSL "$source" -o rex.zip
+            elif command -v wget >/dev/null; then
+                wget -q -T 60 -O rex.zip "$source"
+            else
+                python3 -c 'import urllib.request,sys;sys.stdout.buffer.write(urllib.request.urlopen(sys.argv[1],timeout=60).read(100000001))' "$source" > rex.zip
+            fi
             echo "$archive_sha  rex.zip" | sha256sum -c - >/dev/null
-            unzip -p rex.zip rex > rex ;;
+            if command -v unzip >/dev/null; then
+                unzip -p rex.zip rex > rex
+            else
+                python3 -c 'import zipfile,sys;sys.stdout.buffer.write(zipfile.ZipFile("rex.zip").read("rex"))' > rex
+            fi ;;
         *) exit 2 ;;
     esac
     echo "$digest  rex" | sha256sum -c - >/dev/null
@@ -29,7 +46,12 @@ cd "$base"
 endpoint="unix://$base/socket"
 client() { ./rex -S "$endpoint" --autostart=false "$@"; }
 if [ "$phase" = start ]; then
-    nohup ./rex server run --listen "$endpoint" --state-dir "$base/state" </dev/null >server.log 2>&1 &
+    ./rex version >/dev/null || exit 44
+    if command -v setsid >/dev/null; then
+        nohup setsid ./rex server run --listen "$endpoint" --state-dir "$base/state" </dev/null >server.log 2>&1 &
+    else
+        nohup ./rex server run --listen "$endpoint" --state-dir "$base/state" </dev/null >server.log 2>&1 &
+    fi
     echo "$!" > pid
     count=0
     while [ ! -S socket ]; do

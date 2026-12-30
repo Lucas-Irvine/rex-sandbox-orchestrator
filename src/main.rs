@@ -32,7 +32,7 @@ enum Action {
     Rex(palette::Action),
     /// Show connected accounts, credit balances and expiry dates.
     Status(status::Options),
-    /// Set up a new project and start Claude in Rex.
+    /// Choose a cloud and set up a Rex fleet or run a disposable compute test.
     Init(init::Options),
     /// Show provider billing links and credit checks. Opens no browser unless requested.
     Billing(billing::Options),
@@ -279,14 +279,10 @@ fn main() -> Result<()> {
         ensure!(old.is_none(), "already bound. Use rbox open instead");
         let binding = if provider == "azure" {
             ensure!(
-                !plan
-                    && region.is_none()
-                    && account.is_none()
-                    && zone.is_none()
-                    && credit_receipt.is_none(),
+                !plan && region.is_none() && zone.is_none() && credit_receipt.is_none(),
                 "use the Azure login and preflight workflow"
             );
-            let (label, id) = azure::create(&dir, &name, size, *persistent)?;
+            let (label, id) = azure::create(&dir, &name, size, *persistent, account.as_deref())?;
             live::check(&label, &id, None)?.0
         } else {
             ensure!(
